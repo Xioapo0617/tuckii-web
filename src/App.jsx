@@ -423,7 +423,7 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ url, categories: currentCats.map((c) => c.name) })
         },
-        20000
+        45000
       )
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}))
@@ -544,7 +544,7 @@ export default function App() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ url: normalizeUrl(target.url), categories: currentCats.map((c) => c.name) })
           },
-          20000
+          45000
         )
         if (!res.ok) {
           const errData = await res.json().catch(() => ({}))

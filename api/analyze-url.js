@@ -1,4 +1,7 @@
-const MODELS = ['gemini-3.8-flash', 'gemini-2.5-flash-lite', 'gemini-3.8-flash-lite']
+const MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.8-flash-lite']
+
+// 放寬 Vercel 函數最長執行時間（秒），避免多模型備援鏈被平台提早切斷
+export const maxDuration = 60
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -87,11 +90,11 @@ export default async function handler(req, res) {
       return res.status(400).json({ error: 'Invalid URL' })
     }
 
-    // ---- 抓取網頁（帶常見瀏覽器 User-Agent，10 秒逾時避免卡住）----
+    // ---- 抓取網頁（帶常見瀏覽器 User-Agent，8 秒逾時避免被慢速網站拖死）----
     let html = ''
     try {
       const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), 10000)
+      const timer = setTimeout(() => controller.abort(), 8000)
       try {
         const pageRes = await fetch(target.toString(), {
           headers: {
@@ -156,11 +159,28 @@ export default async function handler(req, res) {
       const model = MODELS[i]
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`
 
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: requestBody,
-      })
+      let response
+      try {
+        const controller = new AbortController()
+        const timer = setTimeout(() => controller.abort(), 10000)
+        try {
+          response = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: requestBody,
+            signal: controller.signal,
+          })
+        } finally {
+          clearTimeout(timer)
+        }
+      } catch (fetchErr) {
+        // 單一模型逾時或連線失敗：不要整條鏈卡死，換下一個模型
+        lastError =
+          fetchErr?.name === 'AbortError' ? `Model ${model} timed out` : String(fetchErr?.message || fetchErr)
+        console.error(`Gemini fetch error (${model}):`, lastError)
+        if (i < MODELS.length - 1) await sleep(500)
+        continue
+      }
 
       if (response.ok) {
         data = await response.json()
@@ -172,13 +192,9 @@ export default async function handler(req, res) {
       lastError = errMsg
       console.error(`Gemini API error (${model}):`, response.status, errMsg)
 
-      const isHighDemand = response.status === 503 || /high demand/i.test(errMsg)
-      if (!isHighDemand) {
-        break
-      }
-
+      // 任何錯誤（503 忙碌、模型下架、配額等）都繼續試下一個模型，不要提早放棄整條鏈
       if (i < MODELS.length - 1) {
-        await sleep(1000)
+        await sleep(500)
       }
     }
 
