@@ -98,3 +98,43 @@ export async function compressImageToWebP(file, maxWidth = 1280, quality = 0.82)
     cleanup()
   }
 }
+
+/**
+ * Compress an image File/Blob for AI analysis: scale so the LONG edge is at
+ * most maxDimension px and encode as JPEG. Returns { base64, mimeType }.
+ * Smaller payloads keep the Gemini request well inside timeout limits.
+ */
+export async function compressImageToJpeg(file, maxDimension = 1024, quality = 0.8) {
+  const { source, width: origW, height: origH, cleanup } = await loadDrawableImage(file)
+
+  try {
+    const longEdge = Math.max(origW, origH)
+    const scale = longEdge > maxDimension ? maxDimension / longEdge : 1
+    const targetW = Math.max(1, Math.round(origW * scale))
+    const targetH = Math.max(1, Math.round(origH * scale))
+
+    const canvas = document.createElement('canvas')
+    canvas.width = targetW
+    canvas.height = targetH
+    const ctx = canvas.getContext('2d')
+    if (!ctx) throw new Error('Canvas 2D context unavailable')
+
+    // JPEG has no alpha channel; flatten transparency onto white
+    ctx.fillStyle = '#FFFFFF'
+    ctx.fillRect(0, 0, targetW, targetH)
+    ctx.drawImage(source, 0, 0, targetW, targetH)
+
+    const blob = await new Promise((resolve, reject) => {
+      canvas.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error('JPEG encoding failed'))),
+        'image/jpeg',
+        quality
+      )
+    })
+
+    const base64 = await blobToBase64(blob)
+    return { base64, mimeType: 'image/jpeg', width: targetW, height: targetH }
+  } finally {
+    cleanup()
+  }
+}

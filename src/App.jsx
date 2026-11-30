@@ -20,7 +20,7 @@ import {
   writeBatch
 } from 'firebase/firestore'
 import { auth, db, googleProvider } from './firebase'
-import { compressImageToWebP } from './utils/image'
+import { compressImageToWebP, compressImageToJpeg } from './utils/image'
 
 const DEFAULT_CATEGORIES = ['口袋名單', '靈感', '學習筆記', '旅行計畫']
 const CATEGORY_COLORS = ['#8B5CF6', '#F59E0B', '#10B981', '#EC4899', '#38BDF8', '#F97316', '#14B8A6', '#6366F1']
@@ -59,6 +59,17 @@ function faviconUrl(url) {
   }
 }
 
+// 帶逾時的 fetch：超過 timeoutMs 就 abort，避免 AI 請求無限卡住
+async function fetchWithTimeout(url, options, timeoutMs) {
+  const controller = new AbortController()
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(url, { ...options, signal: controller.signal })
+  } finally {
+    window.clearTimeout(timer)
+  }
+}
+
 export default function App() {
   const [user, setUser] = useState(null)
   const [loading, setLoading] = useState(true)
@@ -75,7 +86,8 @@ export default function App() {
   const [saving, setSaving] = useState(false)
   const [pickerBookmark, setPickerBookmark] = useState(null) // 正在改分類的書籤
   const [noteModal, setNoteModal] = useState(null) // { id, title, text }
-  const [editBookmark, setEditBookmark] = useState(null) // { id, title, note } 正在編輯名稱的書籤
+  const [editBookmark, setEditBookmark] = useState(null) // { id, title, note, url, type, imageUrl } 正在編輯名稱的書籤
+  const [editAnalyzing, setEditAnalyzing] = useState(false) // 編輯視窗內 AI 重新分析中
   const [renameCategory, setRenameCategory] = useState(null) // { id, name } 正在改名的分類
   const [categoryModal, setCategoryModal] = useState(false)
   const [newCategoryName, setNewCategoryName] = useState('')
@@ -83,6 +95,7 @@ export default function App() {
   const [guideStep, setGuideStep] = useState(null) // null = 關閉；0~3 = 新手引導步驟
 
   const pendingUrlRef = useRef(null)
+  const pendingImageRef = useRef(false) // ?action=image 帶入時，登入後自動開收藏圖片視窗
   const urlInputRef = useRef(null)
   const imageInputRef = useRef(null)
   const categoriesRef = useRef(categories)
@@ -126,6 +139,11 @@ export default function App() {
     }
     if (incoming) {
       pendingUrlRef.current = incoming
+      window.history.replaceState({}, '', window.location.pathname)
+    }
+    // iOS 捷徑分享圖片：?action=image 表示分享流程已把圖片放進剪貼簿，登入後自動開收藏圖片視窗
+    if (params.get('action') === 'image') {
+      pendingImageRef.current = true
       window.history.replaceState({}, '', window.location.pathname)
     }
   }, [])
@@ -251,6 +269,15 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user, dataReady, categories.length])
 
+  // ---- 登入後處理 ?action=image：自動開啟收藏圖片視窗並嘗試帶入剪貼簿圖片 ----
+  useEffect(() => {
+    if (user && dataReady && pendingImageRef.current) {
+      pendingImageRef.current = false
+      void openImageShareModal()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, dataReady, categories.length])
+
   const closeSaveModal = () => {
     setSaveModal((prev) => {
       if (prev?.imagePreviewUrl) {
@@ -280,6 +307,8 @@ export default function App() {
       const currentCats = categoriesRef.current
       const previewUrl = compressed.previewUrl
 
+      // 開窗後不自動跑 AI：使用者可直接手動填標題與備註儲存，
+      // 需要時再點右上角「✨ AI 辨識」按鈕呼叫 handleAnalyzeImage
       setSaveModal((prev) => {
         if (prev?.imagePreviewUrl) URL.revokeObjectURL(prev.imagePreviewUrl)
         return {
@@ -290,14 +319,31 @@ export default function App() {
           imageBlob: compressed.blob,
           imageMimeType: compressed.mimeType,
           imagePreviewUrl: previewUrl,
-          analyzing: true,
+          imageFile: file,
+          analyzing: false,
           titleEdited: false,
           noteEdited: false
         }
       })
+    } catch {
+      showToast('圖片處理失敗，請換一張試試')
+    }
+  }
 
-      try {
-        const res = await fetch('/api/analyze-image', {
+  // ---- AI 辨識圖片（手動點擊才呼叫）：送出前先壓縮至長邊 1024px 的 JPEG，並設 15 秒逾時 ----
+  const handleAnalyzeImage = async () => {
+    const modal = saveModal
+    if (!modal || modal.type !== 'image' || modal.analyzing) return
+    const source = modal.imageFile || modal.imageBlob
+    if (!source) return
+    const previewUrl = modal.imagePreviewUrl
+    const currentCats = categoriesRef.current
+    setSaveModal((prev) => (prev ? { ...prev, analyzing: true } : prev))
+    try {
+      const compressed = await compressImageToJpeg(source, 1024, 0.8)
+      const res = await fetchWithTimeout(
+        '/api/analyze-image',
+        {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -305,35 +351,211 @@ export default function App() {
             mimeType: compressed.mimeType,
             categories: currentCats.map((c) => c.name)
           })
-        })
+        },
+        15000
+      )
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}))
+        throw new Error(errData.error || `AI analyze failed (${res.status})`)
+      }
+      const ai = await res.json()
+      setSaveModal((prev) => {
+        if (!prev || prev.imagePreviewUrl !== previewUrl) return prev
+        const matchedCat = ai.category
+          ? currentCats.find((c) => c.name.trim().toLowerCase() === ai.category.trim().toLowerCase())
+          : null
+        return {
+          ...prev,
+          title: !prev.titleEdited && ai.title ? ai.title : prev.title,
+          note: !prev.noteEdited && ai.note ? ai.note : prev.note,
+          categoryId: matchedCat ? matchedCat.id : prev.categoryId,
+          analyzing: false
+        }
+      })
+      showToast('AI 辨識完成')
+    } catch (err) {
+      console.error('AI analyze error:', err)
+      setSaveModal((prev) =>
+        prev && prev.imagePreviewUrl === previewUrl ? { ...prev, analyzing: false } : prev
+      )
+      showToast(err?.name === 'AbortError' ? 'AI 辨識逾時，請稍後再試' : 'AI 辨識失敗，請稍後再試')
+    }
+  }
+
+  // ---- AI 分析網址（手動點擊才呼叫）：自動填入標題、備註與分類，不阻擋手動儲存 ----
+  const handleAnalyzeUrl = async () => {
+    const modal = saveModal
+    if (!modal || modal.type !== 'url' || modal.analyzing) return
+    const url = normalizeUrl(modal.url)
+    if (!url) {
+      showToast('先貼上網址再分析')
+      return
+    }
+    const currentCats = categoriesRef.current
+    setSaveModal((prev) => (prev ? { ...prev, analyzing: true } : prev))
+    try {
+      const res = await fetchWithTimeout(
+        '/api/analyze-url',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url, categories: currentCats.map((c) => c.name) })
+        },
+        20000
+      )
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}))
+        throw new Error(errData.error || `AI analyze failed (${res.status})`)
+      }
+      const ai = await res.json()
+      if (ai.blocked) {
+        setSaveModal((prev) => (prev ? { ...prev, analyzing: false } : prev))
+        showToast(ai.message || '這個網站阻擋了自動抓取，請手動填寫')
+        return
+      }
+      setSaveModal((prev) => {
+        if (!prev || prev.type !== 'url') return prev
+        const matchedCat = ai.category
+          ? currentCats.find((c) => c.name.trim().toLowerCase() === ai.category.trim().toLowerCase())
+          : null
+        return {
+          ...prev,
+          title: !prev.titleEdited && ai.title ? ai.title : prev.title,
+          note: !prev.noteEdited && ai.note ? ai.note : prev.note,
+          categoryId: matchedCat ? matchedCat.id : prev.categoryId,
+          analyzing: false
+        }
+      })
+      showToast('AI 分析完成')
+    } catch (err) {
+      console.error('AI analyze URL error:', err)
+      setSaveModal((prev) => (prev ? { ...prev, analyzing: false } : prev))
+      showToast(err?.name === 'AbortError' ? 'AI 分析逾時，請稍後再試' : 'AI 分析失敗，請稍後再試')
+    }
+  }
+
+  // ---- 讀取剪貼簿中的圖片（iOS Safari 自動讀取常被權限擋下，失敗回傳 null 或 throw）----
+  const readClipboardImageFile = async () => {
+    if (!navigator.clipboard || typeof navigator.clipboard.read !== 'function') return null
+    const items = await navigator.clipboard.read()
+    for (const item of items) {
+      const imageType = item.types.find((t) => t.startsWith('image/'))
+      if (imageType) {
+        const blob = await item.getType(imageType)
+        const ext = imageType.split('/')[1]?.split('+')[0] || 'png'
+        return new File([blob], `shared-${Date.now()}.${ext}`, { type: imageType })
+      }
+    }
+    return null
+  }
+
+  // ---- ?action=image 專用：先自動試讀剪貼簿，成功直接帶入；失敗改開空視窗顯示「貼上」按鈕 ----
+  const openImageShareModal = async () => {
+    try {
+      const file = await readClipboardImageFile()
+      if (file) {
+        handleImageSelected(file)
+        return
+      }
+    } catch {
+      // 權限被擋或剪貼簿沒有圖片：改開空視窗，讓使用者點按鈕貼上
+    }
+    setSaveModal({
+      type: 'image',
+      title: '圖片書籤',
+      note: '',
+      categoryId: categoriesRef.current[0]?.id || '',
+      imageBlob: null,
+      imageMimeType: '',
+      imagePreviewUrl: '',
+      imageFile: null,
+      analyzing: false,
+      titleEdited: false,
+      noteEdited: false
+    })
+  }
+
+  const handlePasteSharedImage = async () => {
+    try {
+      const file = await readClipboardImageFile()
+      if (file) {
+        handleImageSelected(file)
+        return
+      }
+      showToast('剪貼簿裡沒有圖片，請先從分享選單複製圖片')
+    } catch {
+      showToast('讀不到剪貼簿，請允許權限或改用相簿選圖')
+    }
+  }
+
+  // ---- 編輯視窗內「AI 重新分析」：網址走 analyze-url、圖片走 analyze-image，補分析舊書籤 ----
+  const handleReanalyzeEdit = async () => {
+    const target = editBookmark
+    if (!target || editAnalyzing) return
+    const currentCats = categoriesRef.current
+    setEditAnalyzing(true)
+    try {
+      let ai = null
+      if (target.url) {
+        const res = await fetchWithTimeout(
+          '/api/analyze-url',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url: normalizeUrl(target.url), categories: currentCats.map((c) => c.name) })
+          },
+          20000
+        )
         if (!res.ok) {
           const errData = await res.json().catch(() => ({}))
           throw new Error(errData.error || `AI analyze failed (${res.status})`)
         }
-        const ai = await res.json()
-
-        setSaveModal((prev) => {
-          if (!prev || prev.imagePreviewUrl !== previewUrl) return prev
-          const matchedCat = ai.category
-            ? currentCats.find((c) => c.name.trim().toLowerCase() === ai.category.trim().toLowerCase())
-            : null
-          return {
-            ...prev,
-            title: !prev.titleEdited && ai.title ? ai.title : prev.title,
-            note: !prev.noteEdited && ai.note ? ai.note : prev.note,
-            categoryId: matchedCat ? matchedCat.id : prev.categoryId,
-            analyzing: false
-          }
-        })
-      } catch (err) {
-        console.error('AI analyze error:', err)
-        alert('AI 分析失敗：' + (err?.message || 'Unknown error'))
-        setSaveModal((prev) =>
-          prev && prev.imagePreviewUrl === previewUrl ? { ...prev, analyzing: false } : prev
+        ai = await res.json()
+        if (ai.blocked) {
+          showToast(ai.message || '這個網站阻擋了自動抓取，無法重新分析')
+          return
+        }
+      } else if (target.imageUrl) {
+        const imgRes = await fetch(target.imageUrl)
+        if (!imgRes.ok) throw new Error('Failed to load image')
+        const blob = await imgRes.blob()
+        const compressed = await compressImageToJpeg(blob, 1024, 0.8)
+        const res = await fetchWithTimeout(
+          '/api/analyze-image',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              imageBase64: compressed.base64,
+              mimeType: compressed.mimeType,
+              categories: currentCats.map((c) => c.name)
+            })
+          },
+          15000
         )
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}))
+          throw new Error(errData.error || `AI analyze failed (${res.status})`)
+        }
+        ai = await res.json()
+      } else {
+        showToast('這則書籤沒有可分析的來源')
+        return
       }
-    } catch {
-      showToast('圖片處理失敗，請換一張試試')
+      setEditBookmark((prev) => {
+        if (!prev || prev.id !== target.id) return prev
+        return {
+          ...prev,
+          title: ai.title || prev.title,
+          note: ai.note || prev.note
+        }
+      })
+      showToast('AI 重新分析完成，確認後按儲存')
+    } catch (err) {
+      console.error('AI re-analyze error:', err)
+      showToast(err?.name === 'AbortError' ? 'AI 重新分析逾時，請稍後再試' : 'AI 重新分析失敗，請稍後再試')
+    } finally {
+      setEditAnalyzing(false)
     }
   }
 
@@ -573,7 +795,7 @@ export default function App() {
               </div>
             </div>
             <div className="flex items-start gap-1 shrink-0">
-              <button onClick={(e) => { e.stopPropagation(); setEditBookmark({ id: b.id, title: b.title || '', note: b.note || '' }) }} className="text-white/30 hover:text-white text-sm px-1" aria-label="編輯書籤名稱">✏️</button>
+              <button onClick={(e) => { e.stopPropagation(); setEditBookmark({ id: b.id, title: b.title || '', note: b.note || '', url: b.url || '', type: b.type || 'url', imageUrl: b.imageUrl || '' }) }} className="text-white/30 hover:text-white text-sm px-1" aria-label="編輯書籤名稱">✏️</button>
               <button onClick={() => handleDeleteBookmark(b.id)} className="text-white/30 hover:text-red-400 text-sm px-1" aria-label="刪除書籤">✕</button>
             </div>
           </div>
@@ -598,7 +820,7 @@ export default function App() {
             </div>
           </div>
           <div className="flex items-start gap-1 shrink-0">
-            <button onClick={(e) => { e.stopPropagation(); setEditBookmark({ id: b.id, title: b.title || '', note: b.note || '' }) }} className="text-white/30 hover:text-white text-sm px-1" aria-label="編輯書籤名稱">✏️</button>
+            <button onClick={(e) => { e.stopPropagation(); setEditBookmark({ id: b.id, title: b.title || '', note: b.note || '', url: b.url || '', type: b.type || 'url', imageUrl: b.imageUrl || '' }) }} className="text-white/30 hover:text-white text-sm px-1" aria-label="編輯書籤名稱">✏️</button>
             <button onClick={() => handleDeleteBookmark(b.id)} className="text-white/30 hover:text-red-400 text-sm px-1" aria-label="刪除書籤">✕</button>
           </div>
         </div>
@@ -1004,18 +1226,58 @@ export default function App() {
           <div className="bg-card border border-white/10 w-full max-w-lg rounded-t-3xl sm:rounded-3xl p-5 pb-7 max-h-[90vh] overflow-y-auto text-white" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between mb-4">
               <h3 className="font-bold text-lg">{saveModal.type === 'image' ? '收藏圖片' : '收藏書籤'}</h3>
-              {saveModal.analyzing && (
-                <span className="text-xs text-[#A78BFA] bg-brand/20 px-2.5 py-1 rounded-full">✨ AI 辨識中…</span>
+              {saveModal.analyzing ? (
+                <span className="text-xs text-[#A78BFA] bg-brand/20 px-2.5 py-1 rounded-full">
+                  {saveModal.type === 'image' ? '✨ AI 辨識中…' : '✨ AI 分析中…'}
+                </span>
+              ) : saveModal.type === 'image' ? (
+                <button
+                  type="button"
+                  onClick={handleAnalyzeImage}
+                  disabled={!saveModal.imageBlob}
+                  className="text-xs font-medium text-white bg-brand px-3 py-1.5 rounded-full active:scale-95 transition disabled:opacity-40"
+                >
+                  ✨ AI 辨識
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleAnalyzeUrl}
+                  disabled={!(saveModal.url || '').trim()}
+                  className="text-xs font-medium text-white bg-brand px-3 py-1.5 rounded-full active:scale-95 transition disabled:opacity-40"
+                >
+                  ✨ AI 分析
+                </button>
               )}
             </div>
             {saveModal.type === 'image' ? (
-              <div className="mb-3">
-                <img
-                  src={saveModal.imagePreviewUrl}
-                  alt="圖片預覽"
-                  className="w-full max-h-48 object-contain rounded-2xl bg-paper border border-white/10"
-                />
-              </div>
+              saveModal.imagePreviewUrl ? (
+                <div className="mb-3">
+                  <img
+                    src={saveModal.imagePreviewUrl}
+                    alt="圖片預覽"
+                    className="w-full max-h-48 object-contain rounded-2xl bg-paper border border-white/10"
+                  />
+                </div>
+              ) : (
+                <div className="mb-3 rounded-2xl bg-paper border border-dashed border-white/15 p-5 flex flex-col items-center gap-3">
+                  <p className="text-sm text-white/55 text-center">捷徑分享的圖片還沒帶入，先貼上圖片再收藏</p>
+                  <button
+                    type="button"
+                    onClick={handlePasteSharedImage}
+                    className="w-full py-3 rounded-2xl bg-brand text-white text-sm font-semibold active:scale-[0.98] transition"
+                  >
+                    📋 貼上剛剛分享的圖片
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => imageInputRef.current?.click()}
+                    className="text-xs text-white/55 underline underline-offset-2"
+                  >
+                    或從相簿選圖
+                  </button>
+                </div>
+              )
             ) : (
               <>
                 <label className="block text-xs text-white/45 mb-1">網址</label>
@@ -1070,7 +1332,7 @@ export default function App() {
                 取消
               </button>
               <button
-                disabled={saving}
+                disabled={saving || (saveModal.type === 'image' && !saveModal.imageBlob)}
                 onClick={handleSaveBookmark}
                 className="flex-1 py-3 rounded-2xl bg-brand text-white font-semibold active:scale-[0.98] transition disabled:opacity-60"
               >
@@ -1160,10 +1422,18 @@ export default function App() {
             <textarea
               value={editBookmark.note}
               onChange={(e) => setEditBookmark({ ...editBookmark, note: e.target.value })}
-              className="w-full bg-paper border border-white/10 rounded-2xl px-4 py-3 text-sm outline-none mb-4 resize-none text-white placeholder:text-white/35"
+              className="w-full bg-paper border border-white/10 rounded-2xl px-4 py-3 text-sm outline-none mb-3 resize-none text-white placeholder:text-white/35"
               rows={3}
               placeholder="備註（可留空）"
             />
+            <button
+              type="button"
+              disabled={editAnalyzing}
+              onClick={handleReanalyzeEdit}
+              className="w-full py-3 rounded-2xl bg-brand/20 border border-brand/30 text-[#C4B5FD] text-sm font-medium active:scale-[0.98] transition disabled:opacity-50 mb-3"
+            >
+              {editAnalyzing ? '✨ AI 分析中…' : '✨ AI 重新分析'}
+            </button>
             <div className="flex gap-2">
               <button onClick={() => setEditBookmark(null)} className="flex-1 py-3 rounded-2xl bg-white/5 border border-white/10 font-medium active:scale-[0.98] transition">取消</button>
               <button onClick={handleSaveBookmarkEdit} className="flex-1 py-3 rounded-2xl bg-brand text-white font-semibold active:scale-[0.98] transition">儲存</button>
