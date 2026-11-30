@@ -75,6 +75,8 @@ export default function App() {
   const [saving, setSaving] = useState(false)
   const [pickerBookmark, setPickerBookmark] = useState(null) // 正在改分類的書籤
   const [noteModal, setNoteModal] = useState(null) // { id, title, text }
+  const [editBookmark, setEditBookmark] = useState(null) // { id, title, note } 正在編輯名稱的書籤
+  const [renameCategory, setRenameCategory] = useState(null) // { id, name } 正在改名的分類
   const [categoryModal, setCategoryModal] = useState(false)
   const [newCategoryName, setNewCategoryName] = useState('')
   const [toast, setToast] = useState('')
@@ -457,6 +459,28 @@ export default function App() {
     showToast('筆記已儲存')
   }
 
+  const handleSaveBookmarkEdit = async () => {
+    if (!user || !editBookmark) return
+    const title = editBookmark.title.trim()
+    if (!title) { showToast('名稱不能空白'); return }
+    await updateDoc(doc(db, 'users', user.uid, 'bookmarks', editBookmark.id), {
+      title,
+      note: editBookmark.note.trim()
+    })
+    setEditBookmark(null)
+    showToast('已更新')
+  }
+
+  const handleRenameCategory = async () => {
+    if (!user || !renameCategory) return
+    const name = renameCategory.name.trim()
+    if (!name) { showToast('分類名稱不能空白'); return }
+    // 書籤是以 categoryId 連結分類，不存分類名稱，改這筆分類文件即同步反映到該分類下所有書籤
+    await updateDoc(doc(db, 'users', user.uid, 'categories', renameCategory.id), { name })
+    setRenameCategory(null)
+    showToast('分類已改名')
+  }
+
   const handleDeleteBookmark = async (id) => {
     if (!user) return
     if (!window.confirm('刪除這則書籤？')) return
@@ -548,7 +572,10 @@ export default function App() {
                 <span className="text-[11px] px-2 py-0.5 rounded-full bg-white/10 text-white/70">🖼️ 圖片</span>
               </div>
             </div>
-            <button onClick={() => handleDeleteBookmark(b.id)} className="text-white/30 hover:text-red-400 text-sm px-1" aria-label="刪除書籤">✕</button>
+            <div className="flex items-start gap-1 shrink-0">
+              <button onClick={(e) => { e.stopPropagation(); setEditBookmark({ id: b.id, title: b.title || '', note: b.note || '' }) }} className="text-white/30 hover:text-white text-sm px-1" aria-label="編輯書籤名稱">✏️</button>
+              <button onClick={() => handleDeleteBookmark(b.id)} className="text-white/30 hover:text-red-400 text-sm px-1" aria-label="刪除書籤">✕</button>
+            </div>
           </div>
         </div>
       ) : (
@@ -570,7 +597,10 @@ export default function App() {
               </button>
             </div>
           </div>
-          <button onClick={() => handleDeleteBookmark(b.id)} className="text-white/30 hover:text-red-400 text-sm px-1" aria-label="刪除書籤">✕</button>
+          <div className="flex items-start gap-1 shrink-0">
+            <button onClick={(e) => { e.stopPropagation(); setEditBookmark({ id: b.id, title: b.title || '', note: b.note || '' }) }} className="text-white/30 hover:text-white text-sm px-1" aria-label="編輯書籤名稱">✏️</button>
+            <button onClick={() => handleDeleteBookmark(b.id)} className="text-white/30 hover:text-red-400 text-sm px-1" aria-label="刪除書籤">✕</button>
+          </div>
         </div>
       )}
     </div>
@@ -827,8 +857,15 @@ export default function App() {
                   className="relative text-left bg-card border border-white/10 rounded-3xl shadow-card p-4 cursor-pointer active:scale-[0.98] transition"
                 >
                   <div className="w-8 h-8 rounded-xl mb-1 flex items-center justify-center text-lg" style={{ backgroundColor: (cat.color || '#8B5CF6') + '2E' }}>📁</div>
-                  <div className="font-semibold text-white pr-5">{cat.name}</div>
+                  <div className="font-semibold text-white pr-14">{cat.name}</div>
                   <div className="text-xs text-white/45">{countByCategory[cat.id] || 0} 則</div>
+                  <button
+                    onClick={(e) => { e.stopPropagation(); setRenameCategory({ id: cat.id, name: cat.name }) }}
+                    className="absolute top-3 right-9 text-white/30 hover:text-white text-sm px-1"
+                    aria-label={`修改分類名稱 ${cat.name}`}
+                  >
+                    ✏️
+                  </button>
                   <button
                     onClick={(e) => { e.stopPropagation(); handleDeleteCategory(cat) }}
                     className="absolute top-3 right-3 text-white/30 hover:text-red-400 text-sm px-1"
@@ -1100,6 +1137,57 @@ export default function App() {
             <div className="flex gap-2">
               <button onClick={() => setNoteModal(null)} className="flex-1 py-3 rounded-2xl bg-white/5 border border-white/10 font-medium active:scale-[0.98] transition">取消</button>
               <button onClick={handleSaveNote} className="flex-1 py-3 rounded-2xl bg-brand text-white font-semibold active:scale-[0.98] transition">儲存筆記</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 編輯書籤名稱視窗 */}
+      {editBookmark && (
+        <div className="fixed inset-0 bg-black/60 z-50 flex items-end sm:items-center justify-center" onClick={() => setEditBookmark(null)}>
+          <div className="bg-card border border-white/10 w-full max-w-lg rounded-t-3xl sm:rounded-3xl p-5 pb-7 text-white" onClick={(e) => e.stopPropagation()}>
+            <h3 className="font-bold text-lg mb-4">編輯書籤</h3>
+            <label className="block text-xs text-white/45 mb-1">標題名稱</label>
+            <input
+              value={editBookmark.title}
+              onChange={(e) => setEditBookmark({ ...editBookmark, title: e.target.value })}
+              onKeyDown={(e) => { if (e.key === 'Enter') handleSaveBookmarkEdit() }}
+              placeholder="書籤標題"
+              className="w-full bg-paper border border-white/10 rounded-2xl px-4 py-3 text-sm outline-none mb-3 text-white placeholder:text-white/35"
+              autoFocus
+            />
+            <label className="block text-xs text-white/45 mb-1">備註</label>
+            <textarea
+              value={editBookmark.note}
+              onChange={(e) => setEditBookmark({ ...editBookmark, note: e.target.value })}
+              className="w-full bg-paper border border-white/10 rounded-2xl px-4 py-3 text-sm outline-none mb-4 resize-none text-white placeholder:text-white/35"
+              rows={3}
+              placeholder="備註（可留空）"
+            />
+            <div className="flex gap-2">
+              <button onClick={() => setEditBookmark(null)} className="flex-1 py-3 rounded-2xl bg-white/5 border border-white/10 font-medium active:scale-[0.98] transition">取消</button>
+              <button onClick={handleSaveBookmarkEdit} className="flex-1 py-3 rounded-2xl bg-brand text-white font-semibold active:scale-[0.98] transition">儲存</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 修改分類名稱視窗 */}
+      {renameCategory && (
+        <div className="fixed inset-0 bg-black/60 z-50 flex items-end sm:items-center justify-center" onClick={() => setRenameCategory(null)}>
+          <div className="bg-card border border-white/10 w-full max-w-lg rounded-t-3xl sm:rounded-3xl p-5 pb-7 text-white" onClick={(e) => e.stopPropagation()}>
+            <h3 className="font-bold text-lg mb-4">修改分類名稱</h3>
+            <input
+              value={renameCategory.name}
+              onChange={(e) => setRenameCategory({ ...renameCategory, name: e.target.value })}
+              onKeyDown={(e) => { if (e.key === 'Enter') handleRenameCategory() }}
+              placeholder="分類名稱"
+              className="w-full bg-paper border border-white/10 rounded-2xl px-4 py-3 text-sm outline-none mb-4 text-white placeholder:text-white/35"
+              autoFocus
+            />
+            <div className="flex gap-2">
+              <button onClick={() => setRenameCategory(null)} className="flex-1 py-3 rounded-2xl bg-white/5 border border-white/10 font-medium active:scale-[0.98] transition">取消</button>
+              <button onClick={handleRenameCategory} className="flex-1 py-3 rounded-2xl bg-brand text-white font-semibold active:scale-[0.98] transition">儲存</button>
             </div>
           </div>
         </div>
