@@ -484,7 +484,7 @@ export default function App() {
       }
       showToast('剪貼簿裡沒有圖片，請先從分享選單複製圖片')
     } catch {
-      showToast('讀不到剪貼簿，請允許權限或改用相簿選圖')
+      showToast('iOS 沒有放行讀取，請改用下方「長按貼上」框')
     }
   }
 
@@ -1269,6 +1269,29 @@ export default function App() {
                   >
                     📋 貼上剛剛分享的圖片
                   </button>
+                  <p className="text-xs text-white/40 text-center -mt-1">按下後若跳出 iOS 自己的「貼上」小按鈕，再點它一下就會帶入</p>
+                  <div
+                    contentEditable
+                    suppressContentEditableWarning
+                    onPaste={(e) => {
+                      e.stopPropagation()
+                      const items = e.clipboardData?.items
+                      if (!items) return
+                      for (const item of items) {
+                        if (item.type.startsWith('image/')) {
+                          const file = item.getAsFile()
+                          if (file) {
+                            e.preventDefault()
+                            handleImageSelected(file)
+                          }
+                          break
+                        }
+                      }
+                    }}
+                    className="w-full py-3 px-4 rounded-2xl bg-white/5 border border-white/10 text-sm text-white/55 text-center outline-none"
+                  >
+                    或點這裡，長按後選「貼上」
+                  </div>
                   <button
                     type="button"
                     onClick={() => imageInputRef.current?.click()}
