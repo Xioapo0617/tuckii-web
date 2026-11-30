@@ -20,3 +20,13 @@ body {
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
+
+/* iOS Safari zooms the page when a focused input's font-size is under 16px.
+   Force 16px on all form fields; !important is needed because Tailwind
+   text-size utility classes (class selectors) would otherwise win over
+   these element selectors. */
+input,
+textarea,
+select {
+  font-size: 16px !important;
+}
