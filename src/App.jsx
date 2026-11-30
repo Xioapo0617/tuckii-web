@@ -96,6 +96,7 @@ export default function App() {
 
   const pendingUrlRef = useRef(null)
   const pendingImageRef = useRef(false) // ?action=image 帶入時，登入後自動開收藏圖片視窗
+  const pendingSharedImageRef = useRef('') // ?action=image&imageUrl=... 捷徑已上傳好的圖片網址
   const urlInputRef = useRef(null)
   const imageInputRef = useRef(null)
   const categoriesRef = useRef(categories)
@@ -141,9 +142,15 @@ export default function App() {
       pendingUrlRef.current = incoming
       window.history.replaceState({}, '', window.location.pathname)
     }
-    // iOS 捷徑分享圖片：?action=image 表示分享流程已把圖片放進剪貼簿，登入後自動開收藏圖片視窗
+    // iOS 捷徑分享圖片：?action=image 表示要開收藏圖片視窗；
+    // 若同時帶 imageUrl，代表捷徑已透過 /api/shortcut-upload 把圖片上傳到 R2，直接帶入預覽
     if (params.get('action') === 'image') {
-      pendingImageRef.current = true
+      const sharedImageUrl = params.get('imageUrl')
+      if (sharedImageUrl && /^https?:\/\//i.test(sharedImageUrl)) {
+        pendingSharedImageRef.current = sharedImageUrl
+      } else {
+        pendingImageRef.current = true
+      }
       window.history.replaceState({}, '', window.location.pathname)
     }
   }, [])
@@ -269,11 +276,17 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user, dataReady, categories.length])
 
-  // ---- 登入後處理 ?action=image：自動開啟收藏圖片視窗並嘗試帶入剪貼簿圖片 ----
+  // ---- 登入後處理 ?action=image：捷徑已上傳圖片就直接帶入預覽，否則開空視窗嘗試剪貼簿 ----
   useEffect(() => {
-    if (user && dataReady && pendingImageRef.current) {
+    if (user && dataReady && (pendingImageRef.current || pendingSharedImageRef.current)) {
+      const sharedUrl = pendingSharedImageRef.current
       pendingImageRef.current = false
-      void openImageShareModal()
+      pendingSharedImageRef.current = ''
+      if (sharedUrl) {
+        openImportedImageModal(sharedUrl)
+      } else {
+        void openImageShareModal()
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user, dataReady, categories.length])
@@ -334,12 +347,21 @@ export default function App() {
   const handleAnalyzeImage = async () => {
     const modal = saveModal
     if (!modal || modal.type !== 'image' || modal.analyzing) return
-    const source = modal.imageFile || modal.imageBlob
-    if (!source) return
     const previewUrl = modal.imagePreviewUrl
     const currentCats = categoriesRef.current
     setSaveModal((prev) => (prev ? { ...prev, analyzing: true } : prev))
     try {
+      let source = modal.imageFile || modal.imageBlob
+      if (!source && modal.importedImageUrl) {
+        // 捷徑帶入的圖片已在 R2：抓回來壓縮後再送 AI 辨識
+        const imgRes = await fetch(modal.importedImageUrl)
+        if (!imgRes.ok) throw new Error('Failed to load imported image')
+        source = await imgRes.blob()
+      }
+      if (!source) {
+        setSaveModal((prev) => (prev ? { ...prev, analyzing: false } : prev))
+        return
+      }
       const compressed = await compressImageToJpeg(source, 1024, 0.8)
       const res = await fetchWithTimeout(
         '/api/analyze-image',
@@ -447,6 +469,24 @@ export default function App() {
       }
     }
     return null
+  }
+
+  // ---- 捷徑已上傳圖片（?action=image&imageUrl=...）：直接開視窗帶入預覽，不需剪貼簿 ----
+  const openImportedImageModal = (imageUrl) => {
+    setSaveModal({
+      type: 'image',
+      title: '圖片書籤',
+      note: '',
+      categoryId: categoriesRef.current[0]?.id || '',
+      imageBlob: null,
+      imageMimeType: '',
+      imagePreviewUrl: imageUrl,
+      imageFile: null,
+      importedImageUrl: imageUrl,
+      analyzing: false,
+      titleEdited: false,
+      noteEdited: false
+    })
   }
 
   // ---- ?action=image 專用：先自動試讀剪貼簿，成功直接帶入；失敗改開空視窗顯示「貼上」按鈕 ----
@@ -603,6 +643,28 @@ export default function App() {
     if (!user || !saveModal || saving) return
 
     if (saveModal.type === 'image') {
+      // 捷徑帶入的圖片已經在 R2 上：直接寫入 Firestore，不重複上傳
+      if (saveModal.importedImageUrl) {
+        setSaving(true)
+        try {
+          await addDoc(collection(db, 'users', user.uid, 'bookmarks'), {
+            type: 'image',
+            imageUrl: saveModal.importedImageUrl,
+            title: (saveModal.title || '').trim() || '圖片書籤',
+            note: (saveModal.note || '').trim(),
+            categoryId: saveModal.categoryId || '',
+            createdAt: serverTimestamp()
+          })
+          closeSaveModal()
+          showToast('已收藏圖片')
+        } catch (err) {
+          console.error(err)
+          showToast('儲存失敗，請稍後再試')
+        } finally {
+          setSaving(false)
+        }
+        return
+      }
       if (!saveModal.imageBlob) return
       setSaving(true)
       try {
@@ -1234,7 +1296,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handleAnalyzeImage}
-                  disabled={!saveModal.imageBlob}
+                  disabled={!saveModal.imageBlob && !saveModal.importedImageUrl}
                   className="text-xs font-medium text-white bg-brand px-3 py-1.5 rounded-full active:scale-95 transition disabled:opacity-40"
                 >
                   ✨ AI 辨識
@@ -1355,7 +1417,7 @@ export default function App() {
                 取消
               </button>
               <button
-                disabled={saving || (saveModal.type === 'image' && !saveModal.imageBlob)}
+                disabled={saving || (saveModal.type === 'image' && !saveModal.imageBlob && !saveModal.importedImageUrl)}
                 onClick={handleSaveBookmark}
                 className="flex-1 py-3 rounded-2xl bg-brand text-white font-semibold active:scale-[0.98] transition disabled:opacity-60"
               >
