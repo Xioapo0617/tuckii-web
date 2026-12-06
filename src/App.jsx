@@ -59,6 +59,26 @@ function faviconUrl(url) {
   }
 }
 
+function getBookmarkImages(b) {
+  if (!b) return []
+  if (Array.isArray(b.images) && b.images.length > 0) {
+    return b.images.filter((u) => typeof u === 'string' && u.trim())
+  }
+  if (typeof b.imageUrl === 'string' && b.imageUrl.trim()) {
+    return [b.imageUrl.trim()]
+  }
+  return []
+}
+
+function revokeModalObjectUrls(images) {
+  if (!Array.isArray(images)) return
+  images.forEach((img) => {
+    if (img?.isObjectUrl && img?.previewUrl) {
+      URL.revokeObjectURL(img.previewUrl)
+    }
+  })
+}
+
 // 帶逾時的 fetch：超過 timeoutMs 就 abort，避免 AI 請求無限卡住
 async function fetchWithTimeout(url, options, timeoutMs) {
   const controller = new AbortController()
@@ -82,12 +102,14 @@ export default function App() {
   const [keyword, setKeyword] = useState('')
   const [selectedCategory, setSelectedCategory] = useState('all') // 'all' | categoryId | 'uncategorized'
 
-  const [saveModal, setSaveModal] = useState(null) // { type: 'url'|'image', url?, title, note, categoryId, imageBlob?, imageMimeType?, imagePreviewUrl?, analyzing?, titleEdited?, noteEdited? }
+  const [saveModal, setSaveModal] = useState(null) // { type: 'url'|'image', url?, title, note, categoryId, images?, selectedImageIdx?, analyzing?, titleEdited?, noteEdited? }
   const [saving, setSaving] = useState(false)
   const [pickerBookmark, setPickerBookmark] = useState(null) // 正在改分類的書籤
   const [noteModal, setNoteModal] = useState(null) // { id, title, text }
-  const [editBookmark, setEditBookmark] = useState(null) // { id, title, note, url, type, imageUrl } 正在編輯名稱的書籤
+  const [editBookmark, setEditBookmark] = useState(null) // { id, title, note, url, type, images } 正在編輯的書籤
+  const [editSaving, setEditSaving] = useState(false)
   const [editAnalyzing, setEditAnalyzing] = useState(false) // 編輯視窗內 AI 重新分析中
+  const [lightbox, setLightbox] = useState(null) // { images: string[], index: number, title: string }
   const [renameCategory, setRenameCategory] = useState(null) // { id, name } 正在改名的分類
   const [categoryModal, setCategoryModal] = useState(false)
   const [newCategoryName, setNewCategoryName] = useState('')
@@ -99,6 +121,9 @@ export default function App() {
   const pendingSharedImageRef = useRef('') // ?action=image&imageUrl=... 捷徑已上傳好的圖片網址
   const urlInputRef = useRef(null)
   const imageInputRef = useRef(null)
+  const editAddImageInputRef = useRef(null)
+  const editReplaceImageInputRef = useRef(null)
+  const editReplaceIndexRef = useRef(-1)
   const categoriesRef = useRef(categories)
   categoriesRef.current = categories
 
@@ -291,11 +316,30 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user, dataReady, categories.length])
 
+  const uploadImageBlobToR2 = async (blob, mimeType, uid) => {
+    const signRes = await fetch('/api/r2-upload-url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contentType: mimeType || 'image/webp',
+        userId: uid
+      })
+    })
+    if (!signRes.ok) throw new Error('Failed to get upload URL')
+    const { uploadUrl, publicUrl } = await signRes.json()
+
+    const putRes = await fetch(uploadUrl, {
+      method: 'PUT',
+      headers: { 'Content-Type': mimeType || 'image/webp' },
+      body: blob
+    })
+    if (!putRes.ok) throw new Error('Failed to upload image to R2')
+    return publicUrl
+  }
+
   const closeSaveModal = () => {
     setSaveModal((prev) => {
-      if (prev?.imagePreviewUrl) {
-        URL.revokeObjectURL(prev.imagePreviewUrl)
-      }
+      revokeModalObjectUrls(prev?.images)
       return null
     })
   }
@@ -311,28 +355,51 @@ export default function App() {
     })
   }
 
-  const handleImageSelected = async (file) => {
-    if (!file || !file.type?.startsWith('image/')) return
+  const handleImagesSelected = async (fileOrList) => {
+    const files = Array.from(
+      fileOrList instanceof File ? [fileOrList] : (fileOrList || [])
+    ).filter((f) => f && f.type?.startsWith('image/'))
+    if (files.length === 0) return
+
     try {
-      const compressed = await compressImageToWebP(file, 1280)
-      const rawName = (file.name || '').replace(/\.[^.]+$/, '').trim()
+      const processed = []
+      for (const file of files) {
+        const compressed = await compressImageToWebP(file, 1280)
+        processed.push({
+          id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          previewUrl: compressed.previewUrl,
+          isObjectUrl: true,
+          blob: compressed.blob,
+          mimeType: compressed.mimeType,
+          file,
+          remoteUrl: ''
+        })
+      }
+
+      const firstFile = files[0]
+      const rawName = (firstFile.name || '').replace(/\.[^.]+$/, '').trim()
       const defaultTitle = rawName && rawName !== 'image' ? rawName : '圖片書籤'
       const currentCats = categoriesRef.current
-      const previewUrl = compressed.previewUrl
 
       // 開窗後不自動跑 AI：使用者可直接手動填標題與備註儲存，
       // 需要時再點右上角「✨ AI 辨識」按鈕呼叫 handleAnalyzeImage
       setSaveModal((prev) => {
-        if (prev?.imagePreviewUrl) URL.revokeObjectURL(prev.imagePreviewUrl)
+        if (prev?.type === 'image') {
+          const nextImages = [...(prev.images || []), ...processed]
+          return {
+            ...prev,
+            images: nextImages,
+            selectedImageIdx: prev.images?.length ? prev.selectedImageIdx : 0
+          }
+        }
+        revokeModalObjectUrls(prev?.images)
         return {
           type: 'image',
           title: defaultTitle,
           note: '',
           categoryId: currentCats[0]?.id || '',
-          imageBlob: compressed.blob,
-          imageMimeType: compressed.mimeType,
-          imagePreviewUrl: previewUrl,
-          imageFile: file,
+          images: processed,
+          selectedImageIdx: 0,
           analyzing: false,
           titleEdited: false,
           noteEdited: false
@@ -343,18 +410,36 @@ export default function App() {
     }
   }
 
-  // ---- AI 辨識圖片（手動點擊才呼叫）：送出前先壓縮至長邊 1024px 的 JPEG，並設 15 秒逾時 ----
+  const removeSaveModalImage = (idx) => {
+    setSaveModal((prev) => {
+      if (!prev || prev.type !== 'image') return prev
+      const target = prev.images?.[idx]
+      if (target?.isObjectUrl && target?.previewUrl) {
+        URL.revokeObjectURL(target.previewUrl)
+      }
+      const nextImages = (prev.images || []).filter((_, i) => i !== idx)
+      const nextSelected =
+        nextImages.length === 0
+          ? 0
+          : Math.min(prev.selectedImageIdx || 0, nextImages.length - 1)
+      return { ...prev, images: nextImages, selectedImageIdx: nextSelected }
+    })
+  }
+
+  // ---- AI 辨識圖片（手動點擊才呼叫）：針對目前選中（預設第一張）圖片壓縮至長邊 1024px 的 JPEG，並設 15 秒逾時 ----
   const handleAnalyzeImage = async () => {
     const modal = saveModal
     if (!modal || modal.type !== 'image' || modal.analyzing) return
-    const previewUrl = modal.imagePreviewUrl
+    const targetImg = modal.images?.[modal.selectedImageIdx || 0] || modal.images?.[0]
+    if (!targetImg) return
+    const targetId = targetImg.id
     const currentCats = categoriesRef.current
     setSaveModal((prev) => (prev ? { ...prev, analyzing: true } : prev))
     try {
-      let source = modal.imageFile || modal.imageBlob
-      if (!source && modal.importedImageUrl) {
+      let source = targetImg.file || targetImg.blob
+      if (!source && targetImg.remoteUrl) {
         // 捷徑帶入的圖片已在 R2：抓回來壓縮後再送 AI 辨識
-        const imgRes = await fetch(modal.importedImageUrl)
+        const imgRes = await fetch(targetImg.remoteUrl)
         if (!imgRes.ok) throw new Error('Failed to load imported image')
         source = await imgRes.blob()
       }
@@ -382,7 +467,7 @@ export default function App() {
       }
       const ai = await res.json()
       setSaveModal((prev) => {
-        if (!prev || prev.imagePreviewUrl !== previewUrl) return prev
+        if (!prev || prev.type !== 'image' || !prev.images?.some((i) => i.id === targetId)) return prev
         const matchedCat = ai.category
           ? currentCats.find((c) => c.name.trim().toLowerCase() === ai.category.trim().toLowerCase())
           : null
@@ -397,9 +482,7 @@ export default function App() {
       showToast('AI 辨識完成')
     } catch (err) {
       console.error('AI analyze error:', err)
-      setSaveModal((prev) =>
-        prev && prev.imagePreviewUrl === previewUrl ? { ...prev, analyzing: false } : prev
-      )
+      setSaveModal((prev) => (prev ? { ...prev, analyzing: false } : prev))
       showToast(err?.name === 'AbortError' ? 'AI 辨識逾時，請稍後再試' : 'AI 辨識失敗，請稍後再試')
     }
   }
@@ -471,18 +554,25 @@ export default function App() {
     return null
   }
 
-  // ---- 捷徑已上傳圖片（?action=image&imageUrl=...）：直接開視窗帶入預覽，不需剪貼簿 ----
+  // ---- 捷徑已上傳圖片（?action=image&imageUrl=...）：直接開視窗帶入第一張預覽，不需剪貼簿 ----
   const openImportedImageModal = (imageUrl) => {
     setSaveModal({
       type: 'image',
       title: '圖片書籤',
       note: '',
       categoryId: categoriesRef.current[0]?.id || '',
-      imageBlob: null,
-      imageMimeType: '',
-      imagePreviewUrl: imageUrl,
-      imageFile: null,
-      importedImageUrl: imageUrl,
+      images: [
+        {
+          id: `imported-${Date.now()}`,
+          previewUrl: imageUrl,
+          isObjectUrl: false,
+          blob: null,
+          mimeType: '',
+          file: null,
+          remoteUrl: imageUrl
+        }
+      ],
+      selectedImageIdx: 0,
       analyzing: false,
       titleEdited: false,
       noteEdited: false
@@ -494,7 +584,7 @@ export default function App() {
     try {
       const file = await readClipboardImageFile()
       if (file) {
-        handleImageSelected(file)
+        handleImagesSelected(file)
         return
       }
     } catch {
@@ -505,10 +595,8 @@ export default function App() {
       title: '圖片書籤',
       note: '',
       categoryId: categoriesRef.current[0]?.id || '',
-      imageBlob: null,
-      imageMimeType: '',
-      imagePreviewUrl: '',
-      imageFile: null,
+      images: [],
+      selectedImageIdx: 0,
       analyzing: false,
       titleEdited: false,
       noteEdited: false
@@ -519,7 +607,7 @@ export default function App() {
     try {
       const file = await readClipboardImageFile()
       if (file) {
-        handleImageSelected(file)
+        handleImagesSelected(file)
         return
       }
       showToast('剪貼簿裡沒有圖片，請先從分享選單複製圖片')
@@ -555,10 +643,15 @@ export default function App() {
           showToast(ai.message || '這個網站阻擋了自動抓取，無法重新分析')
           return
         }
-      } else if (target.imageUrl) {
-        const imgRes = await fetch(target.imageUrl)
-        if (!imgRes.ok) throw new Error('Failed to load image')
-        const blob = await imgRes.blob()
+      } else if (target.images?.length > 0) {
+        const firstImg = target.images[0]
+        let blob = firstImg.file || firstImg.blob
+        if (!blob && firstImg.remoteUrl) {
+          const imgRes = await fetch(firstImg.remoteUrl)
+          if (!imgRes.ok) throw new Error('Failed to load image')
+          blob = await imgRes.blob()
+        }
+        if (!blob) throw new Error('Failed to load image')
         const compressed = await compressImageToJpeg(blob, 1024, 0.8)
         const res = await fetchWithTimeout(
           '/api/analyze-image',
@@ -610,7 +703,7 @@ export default function App() {
           const file = item.getAsFile()
           if (file) {
             e.preventDefault()
-            handleImageSelected(file)
+            handleImagesSelected(file)
           }
           break
         }
@@ -643,52 +736,23 @@ export default function App() {
     if (!user || !saveModal || saving) return
 
     if (saveModal.type === 'image') {
-      // 捷徑帶入的圖片已經在 R2 上：直接寫入 Firestore，不重複上傳
-      if (saveModal.importedImageUrl) {
-        setSaving(true)
-        try {
-          await addDoc(collection(db, 'users', user.uid, 'bookmarks'), {
-            type: 'image',
-            imageUrl: saveModal.importedImageUrl,
-            title: (saveModal.title || '').trim() || '圖片書籤',
-            note: (saveModal.note || '').trim(),
-            categoryId: saveModal.categoryId || '',
-            createdAt: serverTimestamp()
-          })
-          closeSaveModal()
-          showToast('已收藏圖片')
-        } catch (err) {
-          console.error(err)
-          showToast('儲存失敗，請稍後再試')
-        } finally {
-          setSaving(false)
-        }
-        return
-      }
-      if (!saveModal.imageBlob) return
+      const items = saveModal.images || []
+      if (items.length === 0) return
       setSaving(true)
       try {
-        const signRes = await fetch('/api/r2-upload-url', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contentType: saveModal.imageMimeType || 'image/webp',
-            userId: user.uid
-          })
-        })
-        if (!signRes.ok) throw new Error('Failed to get upload URL')
-        const { uploadUrl, publicUrl } = await signRes.json()
-
-        const putRes = await fetch(uploadUrl, {
-          method: 'PUT',
-          headers: { 'Content-Type': saveModal.imageMimeType || 'image/webp' },
-          body: saveModal.imageBlob
-        })
-        if (!putRes.ok) throw new Error('Failed to upload image to R2')
-
+        const uploadedUrls = []
+        for (const item of items) {
+          if (item.remoteUrl) {
+            uploadedUrls.push(item.remoteUrl)
+          } else if (item.blob) {
+            const url = await uploadImageBlobToR2(item.blob, item.mimeType || 'image/webp', user.uid)
+            uploadedUrls.push(url)
+          }
+        }
         await addDoc(collection(db, 'users', user.uid, 'bookmarks'), {
           type: 'image',
-          imageUrl: publicUrl,
+          images: uploadedUrls,
+          imageUrl: uploadedUrls[0] || '',
           title: (saveModal.title || '').trim() || '圖片書籤',
           note: (saveModal.note || '').trim(),
           categoryId: saveModal.categoryId || '',
@@ -743,16 +807,107 @@ export default function App() {
     showToast('筆記已儲存')
   }
 
+  const closeEditBookmark = () => {
+    setEditBookmark((prev) => {
+      revokeModalObjectUrls(prev?.images)
+      return null
+    })
+  }
+
+  const handleEditAddImages = async (fileList) => {
+    const files = Array.from(fileList || []).filter((f) => f && f.type?.startsWith('image/'))
+    if (files.length === 0) return
+    try {
+      const processed = []
+      for (const file of files) {
+        const compressed = await compressImageToWebP(file, 1280)
+        processed.push({
+          id: `edit-add-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          previewUrl: compressed.previewUrl,
+          isObjectUrl: true,
+          blob: compressed.blob,
+          mimeType: compressed.mimeType,
+          file,
+          remoteUrl: ''
+        })
+      }
+      setEditBookmark((prev) => (prev ? { ...prev, images: [...(prev.images || []), ...processed] } : prev))
+    } catch {
+      showToast('圖片處理失敗，請換一張試試')
+    }
+  }
+
+  const handleEditReplaceImage = async (file, idx) => {
+    if (!file || !file.type?.startsWith('image/') || idx < 0) return
+    try {
+      const compressed = await compressImageToWebP(file, 1280)
+      const replacement = {
+        id: `edit-rep-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        previewUrl: compressed.previewUrl,
+        isObjectUrl: true,
+        blob: compressed.blob,
+        mimeType: compressed.mimeType,
+        file,
+        remoteUrl: ''
+      }
+      setEditBookmark((prev) => {
+        if (!prev) return prev
+        const old = prev.images?.[idx]
+        if (old?.isObjectUrl && old?.previewUrl) URL.revokeObjectURL(old.previewUrl)
+        const nextImages = [...(prev.images || [])]
+        nextImages[idx] = replacement
+        return { ...prev, images: nextImages }
+      })
+    } catch {
+      showToast('圖片處理失敗，請換一張試試')
+    }
+  }
+
+  const removeEditBookmarkImage = (idx) => {
+    setEditBookmark((prev) => {
+      if (!prev) return prev
+      const target = prev.images?.[idx]
+      if (target?.isObjectUrl && target?.previewUrl) {
+        URL.revokeObjectURL(target.previewUrl)
+      }
+      return { ...prev, images: (prev.images || []).filter((_, i) => i !== idx) }
+    })
+  }
+
   const handleSaveBookmarkEdit = async () => {
-    if (!user || !editBookmark) return
+    if (!user || !editBookmark || editSaving) return
     const title = editBookmark.title.trim()
     if (!title) { showToast('名稱不能空白'); return }
-    await updateDoc(doc(db, 'users', user.uid, 'bookmarks', editBookmark.id), {
-      title,
-      note: editBookmark.note.trim()
-    })
-    setEditBookmark(null)
-    showToast('已更新')
+
+    const isImageBookmark = editBookmark.type === 'image' || (editBookmark.images || []).length > 0
+    setEditSaving(true)
+    try {
+      const patch = {
+        title,
+        note: editBookmark.note.trim()
+      }
+      if (isImageBookmark) {
+        const finalImages = []
+        for (const item of editBookmark.images || []) {
+          if (item.remoteUrl) {
+            finalImages.push(item.remoteUrl)
+          } else if (item.blob) {
+            const url = await uploadImageBlobToR2(item.blob, item.mimeType || 'image/webp', user.uid)
+            finalImages.push(url)
+          }
+        }
+        patch.images = finalImages
+        patch.imageUrl = finalImages[0] || ''
+      }
+      await updateDoc(doc(db, 'users', user.uid, 'bookmarks', editBookmark.id), patch)
+      closeEditBookmark()
+      showToast('已更新')
+    } catch (err) {
+      console.error(err)
+      showToast('圖片上傳或更新失敗，請稍後再試')
+    } finally {
+      setEditSaving(false)
+    }
   }
 
   const handleRenameCategory = async () => {
@@ -827,21 +982,112 @@ export default function App() {
   const categoryName = (id) => categories.find((c) => c.id === id)?.name || '未分類'
   const categoryColor = (id) => categories.find((c) => c.id === id)?.color || '#6B7280'
 
-  const renderBookmarkCard = (b) => (
-    <div key={b.id} className="bg-card border border-white/10 rounded-3xl shadow-card p-4">
-      {b.type === 'image' && b.imageUrl ? (
-        <div>
-          <a href={b.imageUrl} target="_blank" rel="noreferrer" className="block mb-3">
-            <img
-              src={b.imageUrl}
-              alt={b.title || '圖片書籤'}
-              loading="lazy"
-              className="w-full max-h-64 object-cover rounded-2xl bg-paper border border-white/5"
-            />
-          </a>
+  const openEditBookmarkModal = (b) => {
+    const imgs = getBookmarkImages(b)
+    setEditBookmark({
+      id: b.id,
+      title: b.title || '',
+      note: b.note || '',
+      url: b.url || '',
+      type: b.type || (imgs.length > 0 ? 'image' : 'url'),
+      images: imgs.map((url, idx) => ({
+        id: `existing-${idx}-${Date.now()}`,
+        previewUrl: url,
+        isObjectUrl: false,
+        blob: null,
+        mimeType: '',
+        file: null,
+        remoteUrl: url
+      }))
+    })
+  }
+
+  const renderBookmarkCard = (b) => {
+    const imgs = getBookmarkImages(b)
+    const isImageCard = b.type === 'image' || imgs.length > 0
+    return (
+      <div key={b.id} className="bg-card border border-white/10 rounded-3xl shadow-card p-4">
+        {isImageCard ? (
+          <div>
+            {imgs.length === 1 && (
+              <button
+                type="button"
+                onClick={() => setLightbox({ images: imgs, index: 0, title: b.title || '圖片書籤' })}
+                className="block w-full mb-3 text-left"
+              >
+                <img
+                  src={imgs[0]}
+                  alt={b.title || '圖片書籤'}
+                  loading="lazy"
+                  className="w-full max-h-64 object-cover rounded-2xl bg-paper border border-white/5"
+                />
+              </button>
+            )}
+            {imgs.length > 1 && (
+              <div className="relative mb-3">
+                <div className="flex gap-2 overflow-x-auto snap-x snap-mandatory no-scrollbar rounded-2xl">
+                  {imgs.map((imgUrl, idx) => (
+                    <button
+                      key={`${b.id}-img-${idx}`}
+                      type="button"
+                      onClick={() => setLightbox({ images: imgs, index: idx, title: b.title || '圖片書籤' })}
+                      className="relative w-full shrink-0 snap-center text-left"
+                    >
+                      <img
+                        src={imgUrl}
+                        alt={`${b.title || '圖片書籤'} (${idx + 1}/${imgs.length})`}
+                        loading="lazy"
+                        className="w-full max-h-64 object-cover rounded-2xl bg-paper border border-white/5"
+                      />
+                      <span className="absolute top-2.5 right-2.5 text-[11px] font-medium px-2 py-0.5 rounded-full bg-black/65 text-white backdrop-blur-sm">
+                        {idx + 1}/{imgs.length}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            <div className="flex items-start gap-3">
+              <div className="flex-1 min-w-0">
+                {imgs.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => setLightbox({ images: imgs, index: 0, title: b.title || '圖片書籤' })}
+                    className="font-semibold leading-snug block truncate text-white text-left w-full"
+                  >
+                    {b.title || '圖片書籤'}
+                  </button>
+                ) : (
+                  <div className="font-semibold leading-snug truncate text-white">{b.title || '圖片書籤'}</div>
+                )}
+                {b.note && <p className="text-sm text-white/60 mt-1.5 whitespace-pre-wrap">{b.note}</p>}
+                <div className="mt-2 flex items-center gap-2 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={(e) => { e.stopPropagation(); setPickerBookmark(b) }}
+                    className="text-[11px] px-2.5 py-0.5 rounded-full text-white active:scale-95 transition"
+                    style={{ backgroundColor: categoryColor(b.categoryId) }}
+                    aria-label={`修改分類，目前是 ${categoryName(b.categoryId)}`}
+                  >
+                    {categoryName(b.categoryId)} ▾
+                  </button>
+                  <span className="text-[11px] px-2 py-0.5 rounded-full bg-white/10 text-white/70">
+                    {imgs.length > 1 ? `🖼️ ${imgs.length} 張` : '🖼️ 圖片'}
+                  </span>
+                </div>
+              </div>
+              <div className="flex items-start gap-1 shrink-0">
+                <button onClick={(e) => { e.stopPropagation(); openEditBookmarkModal(b) }} className="text-white/30 hover:text-white text-sm px-1" aria-label="編輯書籤">✏️</button>
+                <button onClick={() => handleDeleteBookmark(b.id)} className="text-white/30 hover:text-red-400 text-sm px-1" aria-label="刪除書籤">✕</button>
+              </div>
+            </div>
+          </div>
+        ) : (
           <div className="flex items-start gap-3">
+            {faviconUrl(b.url) && <img src={faviconUrl(b.url)} alt="" className="w-6 h-6 rounded-md mt-0.5 bg-white" />}
             <div className="flex-1 min-w-0">
-              <a href={b.imageUrl} target="_blank" rel="noreferrer" className="font-semibold leading-snug block truncate text-white">{b.title || '圖片書籤'}</a>
+              <a href={b.url} target="_blank" rel="noreferrer" className="font-semibold leading-snug block truncate text-white">{b.title}</a>
+              <a href={b.url} target="_blank" rel="noreferrer" className="text-xs block truncate mt-0.5" style={{ color: '#A78BFA' }}>{b.url}</a>
               {b.note && <p className="text-sm text-white/60 mt-1.5 whitespace-pre-wrap">{b.note}</p>}
               <div className="mt-2 flex items-center gap-2">
                 <button
@@ -853,42 +1099,17 @@ export default function App() {
                 >
                   {categoryName(b.categoryId)} ▾
                 </button>
-                <span className="text-[11px] px-2 py-0.5 rounded-full bg-white/10 text-white/70">🖼️ 圖片</span>
               </div>
             </div>
             <div className="flex items-start gap-1 shrink-0">
-              <button onClick={(e) => { e.stopPropagation(); setEditBookmark({ id: b.id, title: b.title || '', note: b.note || '', url: b.url || '', type: b.type || 'url', imageUrl: b.imageUrl || '' }) }} className="text-white/30 hover:text-white text-sm px-1" aria-label="編輯書籤名稱">✏️</button>
+              <button onClick={(e) => { e.stopPropagation(); openEditBookmarkModal(b) }} className="text-white/30 hover:text-white text-sm px-1" aria-label="編輯書籤">✏️</button>
               <button onClick={() => handleDeleteBookmark(b.id)} className="text-white/30 hover:text-red-400 text-sm px-1" aria-label="刪除書籤">✕</button>
             </div>
           </div>
-        </div>
-      ) : (
-        <div className="flex items-start gap-3">
-          {faviconUrl(b.url) && <img src={faviconUrl(b.url)} alt="" className="w-6 h-6 rounded-md mt-0.5 bg-white" />}
-          <div className="flex-1 min-w-0">
-            <a href={b.url} target="_blank" rel="noreferrer" className="font-semibold leading-snug block truncate text-white">{b.title}</a>
-            <a href={b.url} target="_blank" rel="noreferrer" className="text-xs block truncate mt-0.5" style={{ color: '#A78BFA' }}>{b.url}</a>
-            {b.note && <p className="text-sm text-white/60 mt-1.5 whitespace-pre-wrap">{b.note}</p>}
-            <div className="mt-2 flex items-center gap-2">
-              <button
-                type="button"
-                onClick={(e) => { e.stopPropagation(); setPickerBookmark(b) }}
-                className="text-[11px] px-2.5 py-0.5 rounded-full text-white active:scale-95 transition"
-                style={{ backgroundColor: categoryColor(b.categoryId) }}
-                aria-label={`修改分類，目前是 ${categoryName(b.categoryId)}`}
-              >
-                {categoryName(b.categoryId)} ▾
-              </button>
-            </div>
-          </div>
-          <div className="flex items-start gap-1 shrink-0">
-            <button onClick={(e) => { e.stopPropagation(); setEditBookmark({ id: b.id, title: b.title || '', note: b.note || '', url: b.url || '', type: b.type || 'url', imageUrl: b.imageUrl || '' }) }} className="text-white/30 hover:text-white text-sm px-1" aria-label="編輯書籤名稱">✏️</button>
-            <button onClick={() => handleDeleteBookmark(b.id)} className="text-white/30 hover:text-red-400 text-sm px-1" aria-label="刪除書籤">✕</button>
-          </div>
-        </div>
-      )}
-    </div>
-  )
+        )}
+      </div>
+    )
+  }
 
   function renderGuide() {
     const steps = [
@@ -1049,10 +1270,10 @@ export default function App() {
                 ref={imageInputRef}
                 type="file"
                 accept="image/*"
+                multiple
                 className="hidden"
                 onChange={(e) => {
-                  const file = e.target.files?.[0]
-                  if (file) handleImageSelected(file)
+                  if (e.target.files?.length) handleImagesSelected(e.target.files)
                   e.target.value = ''
                 }}
               />
@@ -1186,7 +1407,7 @@ export default function App() {
               <div className="space-y-3 mb-6">
                 {notedBookmarks.map((b) => (
                   <div key={b.id} className="bg-card border border-white/10 rounded-3xl shadow-card p-4">
-                    <a href={b.type === 'image' ? b.imageUrl : b.url} target="_blank" rel="noreferrer" className="font-semibold leading-snug block truncate text-white">{b.title || '圖片書籤'}</a>
+                    <a href={getBookmarkImages(b)[0] || b.url} target="_blank" rel="noreferrer" className="font-semibold leading-snug block truncate text-white">{b.title || '圖片書籤'}</a>
                     <p className="text-sm text-white/65 mt-1.5 whitespace-pre-wrap leading-relaxed">{b.note}</p>
                     <div className="mt-3 flex items-center gap-2">
                       <button
@@ -1215,7 +1436,7 @@ export default function App() {
                   {unnotedBookmarks.map((b) => (
                     <div key={b.id} className="bg-card border border-white/10 rounded-3xl shadow-card p-4 flex items-center gap-3">
                       <div className="flex-1 min-w-0">
-                        <a href={b.type === 'image' ? b.imageUrl : b.url} target="_blank" rel="noreferrer" className="font-semibold leading-snug block truncate text-white">{b.title || '圖片書籤'}</a>
+                        <a href={getBookmarkImages(b)[0] || b.url} target="_blank" rel="noreferrer" className="font-semibold leading-snug block truncate text-white">{b.title || '圖片書籤'}</a>
                         <span className="text-[11px] px-2 py-0.5 rounded-full text-white inline-block mt-1.5" style={{ backgroundColor: categoryColor(b.categoryId) }}>{categoryName(b.categoryId)}</span>
                       </div>
                       <button
@@ -1296,7 +1517,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handleAnalyzeImage}
-                  disabled={!saveModal.imageBlob && !saveModal.importedImageUrl}
+                  disabled={!(saveModal.images?.length > 0)}
                   className="text-xs font-medium text-white bg-brand px-3 py-1.5 rounded-full active:scale-95 transition disabled:opacity-40"
                 >
                   ✨ AI 辨識
@@ -1313,13 +1534,44 @@ export default function App() {
               )}
             </div>
             {saveModal.type === 'image' ? (
-              saveModal.imagePreviewUrl ? (
+              saveModal.images?.length > 0 ? (
                 <div className="mb-3">
-                  <img
-                    src={saveModal.imagePreviewUrl}
-                    alt="圖片預覽"
-                    className="w-full max-h-48 object-contain rounded-2xl bg-paper border border-white/10"
-                  />
+                  <div className="flex items-center justify-between mb-1.5">
+                    <span className="text-xs text-white/45">已選 {saveModal.images.length} 張（點選縮圖可指定 AI 辨識對象）</span>
+                  </div>
+                  <div className="flex gap-2.5 overflow-x-auto pb-1 no-scrollbar">
+                    {saveModal.images.map((img, idx) => {
+                      const isSelected = (saveModal.selectedImageIdx || 0) === idx
+                      return (
+                        <div
+                          key={img.id}
+                          onClick={() => setSaveModal((prev) => (prev ? { ...prev, selectedImageIdx: idx } : prev))}
+                          className={`relative w-24 h-24 shrink-0 rounded-2xl overflow-hidden bg-paper border cursor-pointer transition ${isSelected ? 'ring-2 ring-brand border-brand' : 'border-white/15'}`}
+                        >
+                          <img src={img.previewUrl} alt={`預覽 ${idx + 1}`} className="w-full h-full object-cover" />
+                          <button
+                            type="button"
+                            onClick={(e) => { e.stopPropagation(); removeSaveModalImage(idx) }}
+                            className="absolute top-1 right-1 w-5 h-5 rounded-full bg-black/75 text-white text-xs flex items-center justify-center hover:bg-red-500 transition"
+                            aria-label="移除這張圖片"
+                          >
+                            ×
+                          </button>
+                          <span className="absolute bottom-1 left-1 text-[10px] px-1.5 py-0.5 rounded-full bg-black/65 text-white/90">
+                            {idx + 1}
+                          </span>
+                        </div>
+                      )
+                    })}
+                    <button
+                      type="button"
+                      onClick={() => imageInputRef.current?.click()}
+                      className="w-24 h-24 shrink-0 rounded-2xl border border-dashed border-white/20 bg-white/5 flex flex-col items-center justify-center gap-1 text-xs text-white/70 active:scale-95 transition"
+                    >
+                      <span className="text-lg leading-none">＋</span>
+                      <span>新增圖片</span>
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <div className="mb-3 rounded-2xl bg-paper border border-dashed border-white/15 p-5 flex flex-col items-center gap-3">
@@ -1344,7 +1596,7 @@ export default function App() {
                           const file = item.getAsFile()
                           if (file) {
                             e.preventDefault()
-                            handleImageSelected(file)
+                            handleImagesSelected(file)
                           }
                           break
                         }
@@ -1417,7 +1669,7 @@ export default function App() {
                 取消
               </button>
               <button
-                disabled={saving || (saveModal.type === 'image' && !saveModal.imageBlob && !saveModal.importedImageUrl)}
+                disabled={saving || (saveModal.type === 'image' && !(saveModal.images?.length > 0))}
                 onClick={handleSaveBookmark}
                 className="flex-1 py-3 rounded-2xl bg-brand text-white font-semibold active:scale-[0.98] transition disabled:opacity-60"
               >
@@ -1489,11 +1741,77 @@ export default function App() {
         </div>
       )}
 
-      {/* 編輯書籤名稱視窗 */}
+      {/* 編輯書籤視窗 */}
       {editBookmark && (
-        <div className="fixed inset-0 bg-black/60 z-50 flex items-end sm:items-center justify-center" onClick={() => setEditBookmark(null)}>
-          <div className="bg-card border border-white/10 w-full max-w-lg rounded-t-3xl sm:rounded-3xl p-5 pb-7 text-white" onClick={(e) => e.stopPropagation()}>
+        <div className="fixed inset-0 bg-black/60 z-50 flex items-end sm:items-center justify-center" onClick={() => { if (!editSaving) closeEditBookmark() }}>
+          <div className="bg-card border border-white/10 w-full max-w-lg rounded-t-3xl sm:rounded-3xl p-5 pb-7 max-h-[90vh] overflow-y-auto text-white" onClick={(e) => e.stopPropagation()}>
             <h3 className="font-bold text-lg mb-4">編輯書籤</h3>
+            {(editBookmark.type === 'image' || (editBookmark.images || []).length > 0) && (
+              <div className="mb-3">
+                <label className="block text-xs text-white/45 mb-1.5">圖片（{(editBookmark.images || []).length} 張）</label>
+                <div className="flex gap-2.5 overflow-x-auto pb-1 no-scrollbar">
+                  {(editBookmark.images || []).map((img, idx) => (
+                    <div key={img.id} className="relative w-24 h-24 shrink-0 rounded-2xl overflow-hidden bg-paper border border-white/15">
+                      <img src={img.previewUrl} alt={`圖片 ${idx + 1}`} className="w-full h-full object-cover" />
+                      <button
+                        type="button"
+                        disabled={editSaving}
+                        onClick={() => removeEditBookmarkImage(idx)}
+                        className="absolute top-1 right-1 w-5 h-5 rounded-full bg-black/75 text-white text-xs flex items-center justify-center hover:bg-red-500 transition disabled:opacity-50"
+                        aria-label="刪除這張圖片"
+                      >
+                        ×
+                      </button>
+                      <button
+                        type="button"
+                        disabled={editSaving}
+                        onClick={() => {
+                          editReplaceIndexRef.current = idx
+                          editReplaceImageInputRef.current?.click()
+                        }}
+                        className="absolute bottom-1 inset-x-1.5 py-0.5 rounded-full bg-black/75 text-white text-[11px] font-medium text-center active:scale-95 transition disabled:opacity-50"
+                      >
+                        更換
+                      </button>
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    disabled={editSaving}
+                    onClick={() => editAddImageInputRef.current?.click()}
+                    className="w-24 h-24 shrink-0 rounded-2xl border border-dashed border-white/20 bg-white/5 flex flex-col items-center justify-center gap-1 text-xs text-white/70 active:scale-95 transition disabled:opacity-50"
+                  >
+                    <span className="text-lg leading-none">＋</span>
+                    <span>新增圖片</span>
+                  </button>
+                </div>
+                <input
+                  ref={editAddImageInputRef}
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files?.length) handleEditAddImages(e.target.files)
+                    e.target.value = ''
+                  }}
+                />
+                <input
+                  ref={editReplaceImageInputRef}
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0]
+                    if (file && editReplaceIndexRef.current >= 0) {
+                      handleEditReplaceImage(file, editReplaceIndexRef.current)
+                    }
+                    editReplaceIndexRef.current = -1
+                    e.target.value = ''
+                  }}
+                />
+              </div>
+            )}
             <label className="block text-xs text-white/45 mb-1">標題名稱</label>
             <input
               value={editBookmark.title}
@@ -1513,17 +1831,97 @@ export default function App() {
             />
             <button
               type="button"
-              disabled={editAnalyzing}
+              disabled={editAnalyzing || editSaving}
               onClick={handleReanalyzeEdit}
               className="w-full py-3 rounded-2xl bg-brand/20 border border-brand/30 text-[#C4B5FD] text-sm font-medium active:scale-[0.98] transition disabled:opacity-50 mb-3"
             >
               {editAnalyzing ? '✨ AI 分析中…' : '✨ AI 重新分析'}
             </button>
             <div className="flex gap-2">
-              <button onClick={() => setEditBookmark(null)} className="flex-1 py-3 rounded-2xl bg-white/5 border border-white/10 font-medium active:scale-[0.98] transition">取消</button>
-              <button onClick={handleSaveBookmarkEdit} className="flex-1 py-3 rounded-2xl bg-brand text-white font-semibold active:scale-[0.98] transition">儲存</button>
+              <button disabled={editSaving} onClick={closeEditBookmark} className="flex-1 py-3 rounded-2xl bg-white/5 border border-white/10 font-medium active:scale-[0.98] transition disabled:opacity-50">取消</button>
+              <button disabled={editSaving} onClick={handleSaveBookmarkEdit} className="flex-1 py-3 rounded-2xl bg-brand text-white font-semibold active:scale-[0.98] transition disabled:opacity-60">
+                {editSaving ? '儲存中…' : '儲存'}
+              </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* 大圖預覽 Lightbox（支援多張左右切換） */}
+      {lightbox && (
+        <div
+          className="fixed inset-0 bg-black/90 z-[80] flex flex-col justify-between p-4"
+          onClick={() => setLightbox(null)}
+        >
+          <div className="flex items-center justify-between text-white gap-3" onClick={(e) => e.stopPropagation()}>
+            <div className="min-w-0">
+              <div className="font-semibold text-sm truncate">{lightbox.title}</div>
+              <div className="text-xs text-white/55">{lightbox.index + 1} / {lightbox.images.length}</div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <a
+                href={lightbox.images[lightbox.index]}
+                target="_blank"
+                rel="noreferrer"
+                className="text-xs px-3 py-1.5 rounded-full bg-white/10 text-white/85"
+              >
+                開原圖
+              </a>
+              <button
+                type="button"
+                onClick={() => setLightbox(null)}
+                className="w-8 h-8 rounded-full bg-white/10 text-white flex items-center justify-center text-base"
+                aria-label="關閉預覽"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+
+          <div className="relative flex-1 flex items-center justify-center my-3" onClick={(e) => e.stopPropagation()}>
+            {lightbox.images.length > 1 && (
+              <button
+                type="button"
+                onClick={() => setLightbox((prev) => prev ? { ...prev, index: (prev.index - 1 + prev.images.length) % prev.images.length } : null)}
+                className="absolute left-1 z-10 w-10 h-10 rounded-full bg-black/60 text-white text-xl flex items-center justify-center border border-white/15 active:scale-95 transition"
+                aria-label="上一張"
+              >
+                ‹
+              </button>
+            )}
+            <img
+              src={lightbox.images[lightbox.index]}
+              alt={`${lightbox.title} (${lightbox.index + 1}/${lightbox.images.length})`}
+              className="max-h-[72vh] max-w-full object-contain rounded-2xl"
+            />
+            {lightbox.images.length > 1 && (
+              <button
+                type="button"
+                onClick={() => setLightbox((prev) => prev ? { ...prev, index: (prev.index + 1) % prev.images.length } : null)}
+                className="absolute right-1 z-10 w-10 h-10 rounded-full bg-black/60 text-white text-xl flex items-center justify-center border border-white/15 active:scale-95 transition"
+                aria-label="下一張"
+              >
+                ›
+              </button>
+            )}
+          </div>
+
+          {lightbox.images.length > 1 ? (
+            <div className="flex items-center justify-center gap-2 overflow-x-auto pb-2 no-scrollbar" onClick={(e) => e.stopPropagation()}>
+              {lightbox.images.map((url, idx) => (
+                <button
+                  key={`lb-thumb-${idx}`}
+                  type="button"
+                  onClick={() => setLightbox((prev) => (prev ? { ...prev, index: idx } : null))}
+                  className={`w-12 h-12 shrink-0 rounded-xl overflow-hidden border transition ${lightbox.index === idx ? 'ring-2 ring-brand border-brand' : 'border-white/20 opacity-60'}`}
+                >
+                  <img src={url} alt="" className="w-full h-full object-cover" />
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="h-4" />
+          )}
         </div>
       )}
 
