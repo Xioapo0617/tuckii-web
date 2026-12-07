@@ -21,6 +21,13 @@ import {
 } from 'firebase/firestore'
 import { auth, db, googleProvider } from './firebase'
 import { compressImageToWebP, compressImageToJpeg } from './utils/image'
+import {
+  TuckiiBackgroundStars,
+  TuckiiEmptyIllustration,
+  TuckiiHeaderMascot,
+  TuckiiMagicSpinner,
+  TuckiiToastIcon
+} from './components/TuckiiSprites'
 
 const DEFAULT_CATEGORIES = ['口袋名單', '靈感', '學習筆記', '旅行計畫']
 const CATEGORY_COLORS = ['#8B5CF6', '#F59E0B', '#10B981', '#EC4899', '#38BDF8', '#F97316', '#14B8A6', '#6366F1']
@@ -1330,14 +1337,13 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-paper text-white">
-      <div className="max-w-lg mx-auto px-4 pb-32">
+    <div className="min-h-screen bg-paper text-white relative">
+      <TuckiiBackgroundStars />
+      <div className="max-w-lg mx-auto px-4 pb-32 relative z-10">
         {/* 頂部列 */}
         <header className="flex items-center justify-between pt-5 pb-3">
-          <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-xl bg-brand flex items-center justify-center">
-              <svg viewBox="0 0 64 64" className="w-4 h-4"><path d="M22 10h20a2 2 0 0 1 2 2v42l-12-8-12 8V12a2 2 0 0 1 2-2z" fill="#fff" /></svg>
-            </div>
+          <div className="flex items-center gap-2.5">
+            <TuckiiHeaderMascot />
             <span className="font-bold text-lg text-white">Tuckii 書籤</span>
           </div>
           <span className="text-xs text-white/40">
@@ -1479,8 +1485,9 @@ export default function App() {
               <span className="text-white/35 font-normal"> ・ {visibleBookmarks.length} 則</span>
             </h2>
             {visibleBookmarks.length === 0 ? (
-              <div className="bg-card border border-white/10 rounded-3xl shadow-card p-8 text-center text-white/40 text-sm">
-                {keyword ? '沒有符合搜尋的書籤' : '還沒有書籤，貼上網址收藏第一則吧'}
+              <div className="bg-card border border-white/10 rounded-3xl shadow-card p-8 text-center text-white/55 text-sm">
+                <TuckiiEmptyIllustration mode={keyword ? 'search' : 'empty'} />
+                <p>{keyword ? '沒有符合搜尋的書籤，換個關鍵字試試看' : '這裡還空空的，貼上網址或圖片收藏第一則吧'}</p>
               </div>
             ) : (
               <div className="space-y-3">
@@ -1677,9 +1684,16 @@ export default function App() {
           <div className="bg-card border border-white/10 w-full max-w-lg rounded-t-3xl sm:rounded-3xl p-5 pb-7 max-h-[90vh] overflow-y-auto text-white" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center justify-between mb-4">
               <h3 className="font-bold text-lg">{saveModal.type === 'image' ? '收藏圖片' : '收藏書籤'}</h3>
-              {saveModal.analyzing ? (
-                <span className="text-xs text-[#A78BFA] bg-brand/20 px-2.5 py-1 rounded-full">
-                  {saveModal.type === 'image' ? '✨ AI 辨識中…' : '✨ AI 分析中…'}
+              {saveModal.analyzing || saving ? (
+                <span className="inline-flex items-center gap-1.5 text-xs text-[#C4B5FD] bg-brand/20 border border-brand/30 px-2.5 py-1 rounded-full">
+                  <TuckiiMagicSpinner size="sm" />
+                  <span>
+                    {saving
+                      ? '上傳儲存中…'
+                      : saveModal.type === 'image'
+                        ? 'AI 辨識中…'
+                        : 'AI 分析中…'}
+                  </span>
                 </span>
               ) : saveModal.type === 'image' ? (
                 <button
@@ -2118,9 +2132,16 @@ export default function App() {
               type="button"
               disabled={editAnalyzing || editSaving}
               onClick={handleReanalyzeEdit}
-              className="w-full py-3 rounded-2xl bg-brand/20 border border-brand/30 text-[#C4B5FD] text-sm font-medium active:scale-[0.98] transition disabled:opacity-50 mb-3"
+              className="w-full py-2.5 rounded-2xl bg-brand/20 border border-brand/30 text-[#C4B5FD] text-sm font-medium active:scale-[0.98] transition disabled:opacity-70 mb-3 flex items-center justify-center gap-2"
             >
-              {editAnalyzing ? '✨ AI 分析中…' : '✨ AI 重新分析'}
+              {editAnalyzing || editSaving ? (
+                <>
+                  <TuckiiMagicSpinner size="sm" />
+                  <span>{editSaving ? '上傳儲存中…' : 'AI 分析中…'}</span>
+                </>
+              ) : (
+                '✨ AI 重新分析'
+              )}
             </button>
             <div className="flex gap-2">
               <button disabled={editSaving} onClick={closeEditBookmark} className="flex-1 py-3 rounded-2xl bg-white/5 border border-white/10 font-medium active:scale-[0.98] transition disabled:opacity-50">取消</button>
@@ -2349,8 +2370,9 @@ export default function App() {
 
       {/* Toast（避開底部導覽列） */}
       {toast && (
-        <div className="fixed bottom-24 left-1/2 -translate-x-1/2 bg-white text-[#1A1A1A] text-sm font-medium px-5 py-2.5 rounded-full shadow-card z-[60]">
-          {toast}
+        <div className="fixed bottom-24 left-1/2 -translate-x-1/2 bg-white text-[#1A1A1A] text-sm font-medium px-4 py-2.5 rounded-full shadow-card z-[60] flex items-center gap-2 whitespace-nowrap">
+          <TuckiiToastIcon />
+          <span>{toast}</span>
         </div>
       )}
     </div>
