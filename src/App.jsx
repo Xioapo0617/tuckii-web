@@ -70,6 +70,11 @@ function getBookmarkImages(b) {
   return []
 }
 
+function getCategorySubs(cat) {
+  if (!cat || !Array.isArray(cat.subCategories)) return []
+  return cat.subCategories.filter((s) => typeof s === 'string' && s.trim())
+}
+
 function revokeModalObjectUrls(images) {
   if (!Array.isArray(images)) return
   images.forEach((img) => {
@@ -101,16 +106,21 @@ export default function App() {
   const [urlInput, setUrlInput] = useState('')
   const [keyword, setKeyword] = useState('')
   const [selectedCategory, setSelectedCategory] = useState('all') // 'all' | categoryId | 'uncategorized'
+  const [selectedSubCategory, setSelectedSubCategory] = useState('all') // 'all' | subCategoryName
 
-  const [saveModal, setSaveModal] = useState(null) // { type: 'url'|'image', url?, title, note, categoryId, images?, selectedImageIdx?, analyzing?, titleEdited?, noteEdited? }
+  const [saveModal, setSaveModal] = useState(null) // { type: 'url'|'image', url?, title, note, categoryId, subCategory?, images?, selectedImageIdx?, analyzing?, titleEdited?, noteEdited? }
   const [saving, setSaving] = useState(false)
   const [pickerBookmark, setPickerBookmark] = useState(null) // 正在改分類的書籤
+  const [pickerExpandedCatId, setPickerExpandedCatId] = useState('') // 分類選單展開中的主分類
   const [noteModal, setNoteModal] = useState(null) // { id, title, text }
-  const [editBookmark, setEditBookmark] = useState(null) // { id, title, note, url, type, images } 正在編輯的書籤
+  const [editBookmark, setEditBookmark] = useState(null) // { id, title, note, url, type, categoryId, subCategory, images } 正在編輯的書籤
   const [editSaving, setEditSaving] = useState(false)
   const [editAnalyzing, setEditAnalyzing] = useState(false) // 編輯視窗內 AI 重新分析中
   const [lightbox, setLightbox] = useState(null) // { images: string[], index: number, title: string }
   const [renameCategory, setRenameCategory] = useState(null) // { id, name } 正在改名的分類
+  const [subCatModal, setSubCatModal] = useState(null) // { categoryId } 管理子目錄視窗
+  const [newSubCatName, setNewSubCatName] = useState('')
+  const [renamingSub, setRenamingSub] = useState(null) // { oldName, newName }
   const [categoryModal, setCategoryModal] = useState(false)
   const [newCategoryName, setNewCategoryName] = useState('')
   const [toast, setToast] = useState('')
@@ -277,7 +287,7 @@ export default function App() {
           const batch = writeBatch(db)
           DEFAULT_CATEGORIES.forEach((name, i) => {
             const ref = doc(collection(db, 'users', user.uid, 'categories'))
-            batch.set(ref, { name, color: CATEGORY_COLORS[i % CATEGORY_COLORS.length], createdAt: serverTimestamp() })
+            batch.set(ref, { name, color: CATEGORY_COLORS[i % CATEGORY_COLORS.length], subCategories: [], createdAt: serverTimestamp() })
           })
           await batch.commit()
         }
@@ -351,7 +361,8 @@ export default function App() {
       url: clean,
       title: guessTitle(clean),
       note: '',
-      categoryId: categories[0]?.id || ''
+      categoryId: categories[0]?.id || '',
+      subCategory: ''
     })
   }
 
@@ -398,6 +409,7 @@ export default function App() {
           title: defaultTitle,
           note: '',
           categoryId: currentCats[0]?.id || '',
+          subCategory: '',
           images: processed,
           selectedImageIdx: 0,
           analyzing: false,
@@ -561,6 +573,7 @@ export default function App() {
       title: '圖片書籤',
       note: '',
       categoryId: categoriesRef.current[0]?.id || '',
+      subCategory: '',
       images: [
         {
           id: `imported-${Date.now()}`,
@@ -595,6 +608,7 @@ export default function App() {
       title: '圖片書籤',
       note: '',
       categoryId: categoriesRef.current[0]?.id || '',
+      subCategory: '',
       images: [],
       selectedImageIdx: 0,
       analyzing: false,
@@ -756,6 +770,7 @@ export default function App() {
           title: (saveModal.title || '').trim() || '圖片書籤',
           note: (saveModal.note || '').trim(),
           categoryId: saveModal.categoryId || '',
+          subCategory: (saveModal.subCategory || '').trim(),
           createdAt: serverTimestamp()
         })
         closeSaveModal()
@@ -778,6 +793,7 @@ export default function App() {
         title: (saveModal.title || '').trim() || guessTitle(url),
         note: (saveModal.note || '').trim(),
         categoryId: saveModal.categoryId || '',
+        subCategory: (saveModal.subCategory || '').trim(),
         createdAt: serverTimestamp()
       })
       closeSaveModal()
@@ -788,12 +804,21 @@ export default function App() {
     }
   }
 
-  const handleChangeCategory = async (bookmark, newCategoryId) => {
+  const openPickerModal = (bookmark) => {
+    setPickerBookmark(bookmark)
+    setPickerExpandedCatId(bookmark.categoryId || '')
+  }
+
+  const handleChangeCategory = async (bookmark, newCategoryId, newSubCategory = '') => {
     if (!user) return
     setPickerBookmark(null)
-    if ((bookmark.categoryId || '') === (newCategoryId || '')) return
+    setPickerExpandedCatId('')
+    const nextCatId = newCategoryId || ''
+    const nextSub = nextCatId ? (newSubCategory || '').trim() : ''
+    if ((bookmark.categoryId || '') === nextCatId && (bookmark.subCategory || '') === nextSub) return
     await updateDoc(doc(db, 'users', user.uid, 'bookmarks', bookmark.id), {
-      categoryId: newCategoryId || ''
+      categoryId: nextCatId,
+      subCategory: nextSub
     })
     showToast('分類已更新')
   }
@@ -884,7 +909,9 @@ export default function App() {
     try {
       const patch = {
         title,
-        note: editBookmark.note.trim()
+        note: editBookmark.note.trim(),
+        categoryId: editBookmark.categoryId || '',
+        subCategory: editBookmark.categoryId ? (editBookmark.subCategory || '').trim() : ''
       }
       if (isImageBookmark) {
         const finalImages = []
@@ -932,6 +959,7 @@ export default function App() {
     await addDoc(collection(db, 'users', user.uid, 'categories'), {
       name,
       color: CATEGORY_COLORS[categories.length % CATEGORY_COLORS.length],
+      subCategories: [],
       createdAt: serverTimestamp()
     })
     setNewCategoryName('')
@@ -945,12 +973,91 @@ export default function App() {
     const affected = bookmarks.filter((b) => b.categoryId === cat.id)
     const batch = writeBatch(db)
     affected.forEach((b) => {
-      batch.update(doc(db, 'users', user.uid, 'bookmarks', b.id), { categoryId: '' })
+      batch.update(doc(db, 'users', user.uid, 'bookmarks', b.id), { categoryId: '', subCategory: '' })
     })
     await batch.commit()
     await deleteDoc(doc(db, 'users', user.uid, 'categories', cat.id))
-    if (selectedCategory === cat.id) setSelectedCategory('all')
+    if (selectedCategory === cat.id) {
+      setSelectedCategory('all')
+      setSelectedSubCategory('all')
+    }
     showToast('分類已刪除')
+  }
+
+  const handleAddSubCategory = async () => {
+    if (!user || !subCatModal) return
+    const cat = categories.find((c) => c.id === subCatModal.categoryId)
+    if (!cat) return
+    const name = newSubCatName.trim()
+    if (!name) return
+    const existing = getCategorySubs(cat)
+    if (existing.some((s) => s.toLowerCase() === name.toLowerCase())) {
+      showToast('子目錄名稱已存在')
+      return
+    }
+    await updateDoc(doc(db, 'users', user.uid, 'categories', cat.id), {
+      subCategories: [...existing, name]
+    })
+    setNewSubCatName('')
+    showToast('子目錄已新增')
+  }
+
+  const handleRenameSubCategory = async () => {
+    if (!user || !subCatModal || !renamingSub) return
+    const cat = categories.find((c) => c.id === subCatModal.categoryId)
+    if (!cat) return
+    const oldName = renamingSub.oldName
+    const newName = renamingSub.newName.trim()
+    if (!newName) { showToast('子目錄名稱不能空白'); return }
+    if (newName === oldName) { setRenamingSub(null); return }
+    const existing = getCategorySubs(cat)
+    if (existing.some((s) => s !== oldName && s.toLowerCase() === newName.toLowerCase())) {
+      showToast('子目錄名稱已存在')
+      return
+    }
+    const nextSubs = existing.map((s) => (s === oldName ? newName : s))
+    await updateDoc(doc(db, 'users', user.uid, 'categories', cat.id), {
+      subCategories: nextSubs
+    })
+    const affected = bookmarks.filter((b) => b.categoryId === cat.id && (b.subCategory || '') === oldName)
+    if (affected.length > 0) {
+      const batch = writeBatch(db)
+      affected.forEach((b) => {
+        batch.update(doc(db, 'users', user.uid, 'bookmarks', b.id), { subCategory: newName })
+      })
+      await batch.commit()
+    }
+    if (selectedCategory === cat.id && selectedSubCategory === oldName) {
+      setSelectedSubCategory(newName)
+    }
+    setRenamingSub(null)
+    showToast('子目錄已改名')
+  }
+
+  const handleDeleteSubCategory = async (cat, subName) => {
+    if (!user || !cat) return
+    if (!window.confirm(`刪除子目錄「${subName}」？該子目錄下的書籤會保留在「${cat.name}」主分類中，不會被刪除。`)) return
+    const affected = bookmarks.filter((b) => b.categoryId === cat.id && (b.subCategory || '') === subName)
+    if (affected.length > 0) {
+      const batch = writeBatch(db)
+      affected.forEach((b) => {
+        batch.update(doc(db, 'users', user.uid, 'bookmarks', b.id), { subCategory: '' })
+      })
+      await batch.commit()
+    }
+    const nextSubs = getCategorySubs(cat).filter((s) => s !== subName)
+    await updateDoc(doc(db, 'users', user.uid, 'categories', cat.id), {
+      subCategories: nextSubs
+    })
+    if (selectedCategory === cat.id && selectedSubCategory === subName) {
+      setSelectedSubCategory('all')
+    }
+    showToast('子目錄已刪除')
+  }
+
+  const selectMainCategory = (catId) => {
+    setSelectedCategory(catId)
+    setSelectedSubCategory('all')
   }
 
   const countByCategory = useMemo(() => {
@@ -966,21 +1073,30 @@ export default function App() {
     const kw = keyword.trim().toLowerCase()
     return bookmarks.filter((b) => {
       if (selectedCategory === 'uncategorized' && b.categoryId) return false
-      if (selectedCategory !== 'all' && selectedCategory !== 'uncategorized' && b.categoryId !== selectedCategory) return false
+      if (selectedCategory !== 'all' && selectedCategory !== 'uncategorized') {
+        if (b.categoryId !== selectedCategory) return false
+        if (selectedSubCategory !== 'all' && (b.subCategory || '') !== selectedSubCategory) return false
+      }
       if (!kw) return true
       return (
         (b.title || '').toLowerCase().includes(kw) ||
         (b.url || '').toLowerCase().includes(kw) ||
-        (b.note || '').toLowerCase().includes(kw)
+        (b.note || '').toLowerCase().includes(kw) ||
+        (b.subCategory || '').toLowerCase().includes(kw)
       )
     })
-  }, [bookmarks, keyword, selectedCategory])
+  }, [bookmarks, keyword, selectedCategory, selectedSubCategory])
 
   const notedBookmarks = useMemo(() => bookmarks.filter((b) => (b.note || '').trim()), [bookmarks])
   const unnotedBookmarks = useMemo(() => bookmarks.filter((b) => !(b.note || '').trim()), [bookmarks])
 
   const categoryName = (id) => categories.find((c) => c.id === id)?.name || '未分類'
   const categoryColor = (id) => categories.find((c) => c.id === id)?.color || '#6B7280'
+  const formatBookmarkCategory = (b) => {
+    if (!b?.categoryId) return '未分類'
+    const main = categoryName(b.categoryId)
+    return b.subCategory ? `${main} / ${b.subCategory}` : main
+  }
 
   const openEditBookmarkModal = (b) => {
     const imgs = getBookmarkImages(b)
@@ -990,6 +1106,8 @@ export default function App() {
       note: b.note || '',
       url: b.url || '',
       type: b.type || (imgs.length > 0 ? 'image' : 'url'),
+      categoryId: b.categoryId || '',
+      subCategory: b.subCategory || '',
       images: imgs.map((url, idx) => ({
         id: `existing-${idx}-${Date.now()}`,
         previewUrl: url,
@@ -1064,12 +1182,12 @@ export default function App() {
                 <div className="mt-2 flex items-center gap-2 flex-wrap">
                   <button
                     type="button"
-                    onClick={(e) => { e.stopPropagation(); setPickerBookmark(b) }}
+                    onClick={(e) => { e.stopPropagation(); openPickerModal(b) }}
                     className="text-[11px] px-2.5 py-0.5 rounded-full text-white active:scale-95 transition"
                     style={{ backgroundColor: categoryColor(b.categoryId) }}
-                    aria-label={`修改分類，目前是 ${categoryName(b.categoryId)}`}
+                    aria-label={`修改分類，目前是 ${formatBookmarkCategory(b)}`}
                   >
-                    {categoryName(b.categoryId)} ▾
+                    {formatBookmarkCategory(b)} ▾
                   </button>
                   <span className="text-[11px] px-2 py-0.5 rounded-full bg-white/10 text-white/70">
                     {imgs.length > 1 ? `🖼️ ${imgs.length} 張` : '🖼️ 圖片'}
@@ -1092,12 +1210,12 @@ export default function App() {
               <div className="mt-2 flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={(e) => { e.stopPropagation(); setPickerBookmark(b) }}
+                  onClick={(e) => { e.stopPropagation(); openPickerModal(b) }}
                   className="text-[11px] px-2.5 py-0.5 rounded-full text-white active:scale-95 transition"
                   style={{ backgroundColor: categoryColor(b.categoryId) }}
-                  aria-label={`修改分類，目前是 ${categoryName(b.categoryId)}`}
+                  aria-label={`修改分類，目前是 ${formatBookmarkCategory(b)}`}
                 >
-                  {categoryName(b.categoryId)} ▾
+                  {formatBookmarkCategory(b)} ▾
                 </button>
               </div>
             </div>
@@ -1295,9 +1413,9 @@ export default function App() {
             </div>
 
             {/* 分類快速篩選 */}
-            <div className="flex gap-2 overflow-x-auto no-scrollbar mb-4 -mx-4 px-4">
+            <div className="flex gap-2 overflow-x-auto no-scrollbar mb-3 -mx-4 px-4">
               <button
-                onClick={() => setSelectedCategory('all')}
+                onClick={() => selectMainCategory('all')}
                 className={`shrink-0 px-4 py-2 rounded-full text-sm font-medium transition ${selectedCategory === 'all' ? 'bg-brand text-white' : 'bg-card border border-white/10 text-white/70'}`}
               >
                 全部
@@ -1305,7 +1423,7 @@ export default function App() {
               {categories.map((cat) => (
                 <button
                   key={cat.id}
-                  onClick={() => setSelectedCategory(cat.id)}
+                  onClick={() => selectMainCategory(cat.id)}
                   className={`shrink-0 px-4 py-2 rounded-full text-sm font-medium transition ${selectedCategory === cat.id ? 'text-white' : 'bg-card border border-white/10 text-white/70'}`}
                   style={selectedCategory === cat.id ? { backgroundColor: cat.color || '#8B5CF6' } : {}}
                 >
@@ -1314,7 +1432,7 @@ export default function App() {
               ))}
               {(countByCategory['uncategorized'] || 0) > 0 && (
                 <button
-                  onClick={() => setSelectedCategory('uncategorized')}
+                  onClick={() => selectMainCategory('uncategorized')}
                   className={`shrink-0 px-4 py-2 rounded-full text-sm font-medium transition ${selectedCategory === 'uncategorized' ? 'bg-brand text-white' : 'bg-card border border-white/10 text-white/70'}`}
                 >
                   未分類
@@ -1322,9 +1440,42 @@ export default function App() {
               )}
             </div>
 
+            {/* 第二排：子目錄快速篩選（選中主分類且有子目錄時展開） */}
+            {(() => {
+              const activeCat = categories.find((c) => c.id === selectedCategory)
+              const subs = getCategorySubs(activeCat)
+              if (!activeCat || subs.length === 0) return null
+              return (
+                <div className="flex gap-1.5 overflow-x-auto no-scrollbar mb-4 -mx-4 px-4 transition-all duration-200">
+                  <button
+                    onClick={() => setSelectedSubCategory('all')}
+                    className={`shrink-0 px-3 py-1 rounded-full text-xs font-medium transition ${selectedSubCategory === 'all' ? 'bg-white text-[#1A1A1A]' : 'bg-white/5 border border-white/10 text-white/65'}`}
+                  >
+                    全部
+                  </button>
+                  {subs.map((sub) => (
+                    <button
+                      key={sub}
+                      onClick={() => setSelectedSubCategory(sub)}
+                      className={`shrink-0 px-3 py-1 rounded-full text-xs font-medium transition ${selectedSubCategory === sub ? 'text-white' : 'bg-white/5 border border-white/10 text-white/65'}`}
+                      style={selectedSubCategory === sub ? { backgroundColor: activeCat.color || '#8B5CF6' } : {}}
+                    >
+                      {sub}
+                    </button>
+                  ))}
+                </div>
+              )
+            })()}
+
             {/* 書籤清單 */}
             <h2 className="font-semibold text-sm text-white/60 mb-2 px-1">
-              {selectedCategory === 'all' ? '全部書籤' : selectedCategory === 'uncategorized' ? '未分類' : categoryName(selectedCategory)}
+              {selectedCategory === 'all'
+                ? '全部書籤'
+                : selectedCategory === 'uncategorized'
+                  ? '未分類'
+                  : selectedSubCategory !== 'all'
+                    ? `${categoryName(selectedCategory)} / ${selectedSubCategory}`
+                    : categoryName(selectedCategory)}
               <span className="text-white/35 font-normal"> ・ {visibleBookmarks.length} 則</span>
             </h2>
             {visibleBookmarks.length === 0 ? (
@@ -1348,41 +1499,58 @@ export default function App() {
             </div>
             <div className="grid grid-cols-2 gap-3">
               <button
-                onClick={() => { setSelectedCategory('all'); setTab('home') }}
+                onClick={() => { selectMainCategory('all'); setTab('home') }}
                 className="text-left bg-card border border-white/10 rounded-3xl shadow-card p-4 active:scale-[0.98] transition"
               >
                 <div className="text-2xl mb-1">🗂️</div>
                 <div className="font-semibold text-white">全部書籤</div>
                 <div className="text-xs text-white/45">{bookmarks.length} 則</div>
               </button>
-              {categories.map((cat) => (
-                <div
-                  key={cat.id}
-                  onClick={() => { setSelectedCategory(cat.id); setTab('home') }}
-                  className="relative text-left bg-card border border-white/10 rounded-3xl shadow-card p-4 cursor-pointer active:scale-[0.98] transition"
-                >
-                  <div className="w-8 h-8 rounded-xl mb-1 flex items-center justify-center text-lg" style={{ backgroundColor: (cat.color || '#8B5CF6') + '2E' }}>📁</div>
-                  <div className="font-semibold text-white pr-14">{cat.name}</div>
-                  <div className="text-xs text-white/45">{countByCategory[cat.id] || 0} 則</div>
-                  <button
-                    onClick={(e) => { e.stopPropagation(); setRenameCategory({ id: cat.id, name: cat.name }) }}
-                    className="absolute top-3 right-9 text-white/30 hover:text-white text-sm px-1"
-                    aria-label={`修改分類名稱 ${cat.name}`}
+              {categories.map((cat) => {
+                const subs = getCategorySubs(cat)
+                return (
+                  <div
+                    key={cat.id}
+                    onClick={() => { selectMainCategory(cat.id); setTab('home') }}
+                    className="relative text-left bg-card border border-white/10 rounded-3xl shadow-card p-4 cursor-pointer active:scale-[0.98] transition flex flex-col"
                   >
-                    ✏️
-                  </button>
-                  <button
-                    onClick={(e) => { e.stopPropagation(); handleDeleteCategory(cat) }}
-                    className="absolute top-3 right-3 text-white/30 hover:text-red-400 text-sm px-1"
-                    aria-label={`刪除分類 ${cat.name}`}
-                  >
-                    ✕
-                  </button>
-                </div>
-              ))}
+                    <div className="w-8 h-8 rounded-xl mb-1 flex items-center justify-center text-lg" style={{ backgroundColor: (cat.color || '#8B5CF6') + '2E' }}>📁</div>
+                    <div className="font-semibold text-white pr-14">{cat.name}</div>
+                    <div className="text-xs text-white/45">
+                      {countByCategory[cat.id] || 0} 則{subs.length > 0 ? ` ・ ${subs.length} 子目錄` : ''}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setNewSubCatName('')
+                        setRenamingSub(null)
+                        setSubCatModal({ categoryId: cat.id })
+                      }}
+                      className="mt-2.5 self-start text-[11px] px-2.5 py-1 rounded-full bg-white/5 border border-white/10 text-white/75 hover:text-white active:scale-95 transition"
+                    >
+                      📂 管理子目錄
+                    </button>
+                    <button
+                      onClick={(e) => { e.stopPropagation(); setRenameCategory({ id: cat.id, name: cat.name }) }}
+                      className="absolute top-3 right-9 text-white/30 hover:text-white text-sm px-1"
+                      aria-label={`修改分類名稱 ${cat.name}`}
+                    >
+                      ✏️
+                    </button>
+                    <button
+                      onClick={(e) => { e.stopPropagation(); handleDeleteCategory(cat) }}
+                      className="absolute top-3 right-3 text-white/30 hover:text-red-400 text-sm px-1"
+                      aria-label={`刪除分類 ${cat.name}`}
+                    >
+                      ✕
+                    </button>
+                  </div>
+                )
+              })}
               {(countByCategory['uncategorized'] || 0) > 0 && (
                 <button
-                  onClick={() => { setSelectedCategory('uncategorized'); setTab('home') }}
+                  onClick={() => { selectMainCategory('uncategorized'); setTab('home') }}
                   className="text-left bg-card border border-white/10 rounded-3xl shadow-card p-4 active:scale-[0.98] transition"
                 >
                   <div className="text-2xl mb-1">📥</div>
@@ -1412,11 +1580,11 @@ export default function App() {
                     <div className="mt-3 flex items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => setPickerBookmark(b)}
+                        onClick={() => openPickerModal(b)}
                         className="text-[11px] px-2.5 py-0.5 rounded-full text-white active:scale-95 transition"
                         style={{ backgroundColor: categoryColor(b.categoryId) }}
                       >
-                        {categoryName(b.categoryId)} ▾
+                        {formatBookmarkCategory(b)} ▾
                       </button>
                       <button
                         onClick={() => setNoteModal({ id: b.id, title: b.title || '圖片書籤', text: b.note || '' })}
@@ -1642,11 +1810,11 @@ export default function App() {
               placeholder="為什麼存這則？（可留空）"
             />
             <label className="block text-xs text-white/45 mb-2">選擇分類</label>
-            <div className="flex flex-wrap gap-2 mb-5">
+            <div className="flex flex-wrap gap-2 mb-4">
               {categories.map((cat) => (
                 <button
                   key={cat.id}
-                  onClick={() => setSaveModal({ ...saveModal, categoryId: cat.id })}
+                  onClick={() => setSaveModal({ ...saveModal, categoryId: cat.id, subCategory: '' })}
                   className={`px-4 py-2 rounded-full text-sm font-medium transition ${saveModal.categoryId === cat.id ? 'text-white' : 'bg-white/5 border border-white/10 text-white/80'}`}
                   style={saveModal.categoryId === cat.id ? { backgroundColor: cat.color || '#8B5CF6' } : {}}
                 >
@@ -1654,12 +1822,42 @@ export default function App() {
                 </button>
               ))}
               <button
-                onClick={() => setSaveModal({ ...saveModal, categoryId: '' })}
+                onClick={() => setSaveModal({ ...saveModal, categoryId: '', subCategory: '' })}
                 className={`px-4 py-2 rounded-full text-sm font-medium transition ${saveModal.categoryId === '' ? 'bg-white text-[#1A1A1A]' : 'bg-white/5 border border-white/10 text-white/80'}`}
               >
                 未分類
               </button>
             </div>
+            {(() => {
+              const selectedCat = categories.find((c) => c.id === saveModal.categoryId)
+              const subs = getCategorySubs(selectedCat)
+              if (!selectedCat || subs.length === 0) return null
+              return (
+                <div className="mb-5">
+                  <label className="block text-xs text-white/45 mb-2">選擇子目錄（可留空）</label>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setSaveModal({ ...saveModal, subCategory: '' })}
+                      className={`px-3 py-1.5 rounded-full text-xs font-medium transition ${!(saveModal.subCategory || '') ? 'bg-white text-[#1A1A1A]' : 'bg-white/5 border border-white/10 text-white/75'}`}
+                    >
+                      不指定
+                    </button>
+                    {subs.map((sub) => (
+                      <button
+                        key={sub}
+                        type="button"
+                        onClick={() => setSaveModal({ ...saveModal, subCategory: sub })}
+                        className={`px-3 py-1.5 rounded-full text-xs font-medium transition ${saveModal.subCategory === sub ? 'text-white' : 'bg-white/5 border border-white/10 text-white/75'}`}
+                        style={saveModal.subCategory === sub ? { backgroundColor: selectedCat.color || '#8B5CF6' } : {}}
+                      >
+                        {sub}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )
+            })()}
             <div className="flex gap-2">
               <button
                 disabled={saving}
@@ -1686,26 +1884,62 @@ export default function App() {
           <div className="bg-card border border-white/10 w-full max-w-lg rounded-t-3xl sm:rounded-3xl p-5 pb-7 text-white" onClick={(e) => e.stopPropagation()}>
             <h3 className="font-bold text-lg mb-1">修改分類</h3>
             <p className="text-xs text-white/45 mb-4 truncate">{pickerBookmark.title || '圖片書籤'}</p>
-            <div className="space-y-1.5 max-h-72 overflow-y-auto">
+            <div className="space-y-1.5 max-h-80 overflow-y-auto">
               {categories.map((cat) => {
-                const isCurrent = (pickerBookmark.categoryId || '') === cat.id
+                const isCurrentCat = (pickerBookmark.categoryId || '') === cat.id
+                const subs = getCategorySubs(cat)
+                const isExpanded = pickerExpandedCatId === cat.id
                 return (
-                  <button
-                    key={cat.id}
-                    onClick={() => handleChangeCategory(pickerBookmark, cat.id)}
-                    className={`w-full flex items-center justify-between px-4 py-3 rounded-2xl text-sm font-medium transition active:scale-[0.98] ${isCurrent ? 'text-white' : 'bg-white/5 border border-white/10 text-white/85'}`}
-                    style={isCurrent ? { backgroundColor: cat.color || '#8B5CF6' } : {}}
-                  >
-                    <span>📁 {cat.name}</span>
-                    {isCurrent && <span className="text-xs">目前分類 ✓</span>}
-                  </button>
+                  <div key={cat.id} className="space-y-1">
+                    <button
+                      onClick={() => {
+                        if (subs.length === 0) {
+                          handleChangeCategory(pickerBookmark, cat.id, '')
+                        } else {
+                          setPickerExpandedCatId(isExpanded ? '' : cat.id)
+                        }
+                      }}
+                      className={`w-full flex items-center justify-between px-4 py-3 rounded-2xl text-sm font-medium transition active:scale-[0.98] ${isCurrentCat ? 'text-white' : 'bg-white/5 border border-white/10 text-white/85'}`}
+                      style={isCurrentCat ? { backgroundColor: cat.color || '#8B5CF6' } : {}}
+                    >
+                      <span>📁 {cat.name}</span>
+                      <span className="text-xs">
+                        {subs.length > 0 ? (isExpanded ? '▾' : '▸') : (isCurrentCat ? '目前分類 ✓' : '')}
+                      </span>
+                    </button>
+                    {subs.length > 0 && isExpanded && (
+                      <div className="pl-4 space-y-1 pb-1">
+                        <button
+                          onClick={() => handleChangeCategory(pickerBookmark, cat.id, '')}
+                          className={`w-full flex items-center justify-between px-3.5 py-2 rounded-xl text-xs font-medium transition active:scale-[0.98] ${isCurrentCat && !(pickerBookmark.subCategory || '') ? 'bg-white text-[#1A1A1A]' : 'bg-white/5 border border-white/10 text-white/75'}`}
+                        >
+                          <span>全部（不指定子目錄）</span>
+                          {isCurrentCat && !(pickerBookmark.subCategory || '') && <span>✓</span>}
+                        </button>
+                        {subs.map((sub) => {
+                          const isCurrentSub = isCurrentCat && (pickerBookmark.subCategory || '') === sub
+                          return (
+                            <button
+                              key={sub}
+                              onClick={() => handleChangeCategory(pickerBookmark, cat.id, sub)}
+                              className={`w-full flex items-center justify-between px-3.5 py-2 rounded-xl text-xs font-medium transition active:scale-[0.98] ${isCurrentSub ? 'text-white' : 'bg-white/5 border border-white/10 text-white/80'}`}
+                              style={isCurrentSub ? { backgroundColor: cat.color || '#8B5CF6' } : {}}
+                            >
+                              <span>↳ {sub}</span>
+                              {isCurrentSub && <span>✓</span>}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </div>
                 )
               })}
               {(() => {
                 const isCurrent = !(pickerBookmark.categoryId || '')
                 return (
                   <button
-                    onClick={() => handleChangeCategory(pickerBookmark, '')}
+                    onClick={() => handleChangeCategory(pickerBookmark, '', '')}
                     className={`w-full flex items-center justify-between px-4 py-3 rounded-2xl text-sm font-medium transition active:scale-[0.98] ${isCurrent ? 'bg-white text-[#1A1A1A]' : 'bg-white/5 border border-white/10 text-white/85'}`}
                   >
                     <span>📥 未分類</span>
@@ -1829,6 +2063,57 @@ export default function App() {
               rows={3}
               placeholder="備註（可留空）"
             />
+            <label className="block text-xs text-white/45 mb-2">選擇分類</label>
+            <div className="flex flex-wrap gap-2 mb-3">
+              {categories.map((cat) => (
+                <button
+                  key={cat.id}
+                  type="button"
+                  onClick={() => setEditBookmark({ ...editBookmark, categoryId: cat.id, subCategory: '' })}
+                  className={`px-3.5 py-1.5 rounded-full text-xs font-medium transition ${editBookmark.categoryId === cat.id ? 'text-white' : 'bg-white/5 border border-white/10 text-white/80'}`}
+                  style={editBookmark.categoryId === cat.id ? { backgroundColor: cat.color || '#8B5CF6' } : {}}
+                >
+                  {cat.name}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => setEditBookmark({ ...editBookmark, categoryId: '', subCategory: '' })}
+                className={`px-3.5 py-1.5 rounded-full text-xs font-medium transition ${!(editBookmark.categoryId || '') ? 'bg-white text-[#1A1A1A]' : 'bg-white/5 border border-white/10 text-white/80'}`}
+              >
+                未分類
+              </button>
+            </div>
+            {(() => {
+              const selectedCat = categories.find((c) => c.id === editBookmark.categoryId)
+              const subs = getCategorySubs(selectedCat)
+              if (!selectedCat || subs.length === 0) return null
+              return (
+                <div className="mb-3">
+                  <label className="block text-xs text-white/45 mb-2">選擇子目錄（可留空）</label>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setEditBookmark({ ...editBookmark, subCategory: '' })}
+                      className={`px-3 py-1.5 rounded-full text-xs font-medium transition ${!(editBookmark.subCategory || '') ? 'bg-white text-[#1A1A1A]' : 'bg-white/5 border border-white/10 text-white/75'}`}
+                    >
+                      不指定
+                    </button>
+                    {subs.map((sub) => (
+                      <button
+                        key={sub}
+                        type="button"
+                        onClick={() => setEditBookmark({ ...editBookmark, subCategory: sub })}
+                        className={`px-3 py-1.5 rounded-full text-xs font-medium transition ${editBookmark.subCategory === sub ? 'text-white' : 'bg-white/5 border border-white/10 text-white/75'}`}
+                        style={editBookmark.subCategory === sub ? { backgroundColor: selectedCat.color || '#8B5CF6' } : {}}
+                      >
+                        {sub}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )
+            })()}
             <button
               type="button"
               disabled={editAnalyzing || editSaving}
@@ -1924,6 +2209,98 @@ export default function App() {
           )}
         </div>
       )}
+
+      {/* 管理子目錄視窗 */}
+      {subCatModal && (() => {
+        const targetCat = categories.find((c) => c.id === subCatModal.categoryId)
+        if (!targetCat) return null
+        const subs = getCategorySubs(targetCat)
+        return (
+          <div className="fixed inset-0 bg-black/60 z-50 flex items-end sm:items-center justify-center" onClick={() => setSubCatModal(null)}>
+            <div className="bg-card border border-white/10 w-full max-w-lg rounded-t-3xl sm:rounded-3xl p-5 pb-7 max-h-[85vh] overflow-y-auto text-white" onClick={(e) => e.stopPropagation()}>
+              <h3 className="font-bold text-lg mb-1">管理子目錄</h3>
+              <p className="text-xs text-white/45 mb-4">主分類：{targetCat.name}</p>
+              <div className="flex gap-2 mb-4">
+                <input
+                  value={newSubCatName}
+                  onChange={(e) => setNewSubCatName(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter') handleAddSubCategory() }}
+                  placeholder="新增子目錄，例如：東京美食"
+                  className="flex-1 min-w-0 bg-paper border border-white/10 rounded-2xl px-4 py-3 text-sm outline-none text-white placeholder:text-white/35"
+                />
+                <button
+                  type="button"
+                  onClick={handleAddSubCategory}
+                  className="shrink-0 px-4 py-3 rounded-2xl bg-brand text-white text-sm font-semibold active:scale-95 transition"
+                >
+                  新增
+                </button>
+              </div>
+              {subs.length === 0 ? (
+                <div className="rounded-2xl bg-paper border border-white/10 p-5 text-center text-xs text-white/45 mb-4">
+                  還沒有子目錄，從上方輸入名稱新增第一個吧
+                </div>
+              ) : (
+                <div className="space-y-2 mb-4">
+                  {subs.map((sub) => {
+                    const isRenaming = renamingSub?.oldName === sub
+                    return (
+                      <div key={sub} className="flex items-center gap-2 bg-paper border border-white/10 rounded-2xl px-3.5 py-2.5">
+                        {isRenaming ? (
+                          <>
+                            <input
+                              value={renamingSub.newName}
+                              onChange={(e) => setRenamingSub({ ...renamingSub, newName: e.target.value })}
+                              onKeyDown={(e) => { if (e.key === 'Enter') handleRenameSubCategory() }}
+                              className="flex-1 min-w-0 bg-card border border-white/15 rounded-xl px-3 py-1.5 text-sm outline-none text-white"
+                              autoFocus
+                            />
+                            <button
+                              type="button"
+                              onClick={handleRenameSubCategory}
+                              className="text-xs px-3 py-1.5 rounded-xl bg-brand text-white font-medium"
+                            >
+                              儲存
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setRenamingSub(null)}
+                              className="text-xs px-2.5 py-1.5 rounded-xl bg-white/5 text-white/70"
+                            >
+                              取消
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <span className="flex-1 min-w-0 truncate text-sm text-white">↳ {sub}</span>
+                            <button
+                              type="button"
+                              onClick={() => setRenamingSub({ oldName: sub, newName: sub })}
+                              className="text-white/45 hover:text-white text-sm px-1.5"
+                              aria-label={`重新命名子目錄 ${sub}`}
+                            >
+                              ✏️
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteSubCategory(targetCat, sub)}
+                              className="text-white/45 hover:text-red-400 text-sm px-1.5"
+                              aria-label={`刪除子目錄 ${sub}`}
+                            >
+                              ✕
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+              <button onClick={() => setSubCatModal(null)} className="w-full py-3 rounded-2xl bg-white/5 border border-white/10 font-medium active:scale-[0.98] transition">完成</button>
+            </div>
+          </div>
+        )
+      })()}
 
       {/* 修改分類名稱視窗 */}
       {renameCategory && (
