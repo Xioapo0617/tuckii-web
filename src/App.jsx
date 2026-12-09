@@ -1800,29 +1800,65 @@ export default function App() {
             ) : (
               <>
                 <label className="block text-xs text-white/45 mb-1">網址</label>
-                <input
-                  value={saveModal.url}
-                  onChange={(e) => setSaveModal({ ...saveModal, url: e.target.value })}
-                  className="w-full bg-paper border border-white/10 rounded-2xl px-4 py-3 text-sm outline-none mb-3 text-white"
-                  inputMode="url"
-                />
+                <div className="relative mb-3">
+                  <input
+                    value={saveModal.url}
+                    onChange={(e) => setSaveModal({ ...saveModal, url: e.target.value })}
+                    className="w-full bg-paper border border-white/10 rounded-2xl px-4 py-3 pr-11 text-sm outline-none text-white"
+                    inputMode="url"
+                  />
+                  {saveModal.url && (
+                    <button
+                      type="button"
+                      aria-label="清除網址"
+                      onClick={() => setSaveModal({ ...saveModal, url: '' })}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 w-6 h-6 rounded-full bg-white/10 text-white/60 text-xs flex items-center justify-center active:scale-95 transition"
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
               </>
             )}
             <label className="block text-xs text-white/45 mb-1">標題</label>
-            <input
-              value={saveModal.title}
-              onChange={(e) => setSaveModal({ ...saveModal, title: e.target.value, titleEdited: true })}
-              className="w-full bg-paper border border-white/10 rounded-2xl px-4 py-3 text-sm outline-none mb-3 text-white placeholder:text-white/35"
-              placeholder="幫這則書籤取個名字"
-            />
+            <div className="relative mb-3">
+              <input
+                value={saveModal.title}
+                onChange={(e) => setSaveModal({ ...saveModal, title: e.target.value, titleEdited: true })}
+                className="w-full bg-paper border border-white/10 rounded-2xl px-4 py-3 pr-11 text-sm outline-none text-white placeholder:text-white/35"
+                placeholder="幫這則書籤取個名字"
+              />
+              {saveModal.title && (
+                    <button
+                      type="button"
+                      aria-label="清除標題"
+                      onClick={() => setSaveModal({ ...saveModal, title: '', titleEdited: true })}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 w-6 h-6 rounded-full bg-white/10 text-white/60 text-xs flex items-center justify-center active:scale-95 transition"
+                    >
+                      ✕
+                    </button>
+                  )}
+            </div>
             <label className="block text-xs text-white/45 mb-1">備註</label>
-            <textarea
-              value={saveModal.note}
-              onChange={(e) => setSaveModal({ ...saveModal, note: e.target.value, noteEdited: true })}
-              className="w-full bg-paper border border-white/10 rounded-2xl px-4 py-3 text-sm outline-none mb-4 resize-none text-white placeholder:text-white/35"
-              rows={3}
-              placeholder="為什麼存這則？（可留空）"
-            />
+            <div className="relative mb-4">
+              <textarea
+                value={saveModal.note}
+                onChange={(e) => setSaveModal({ ...saveModal, note: e.target.value, noteEdited: true })}
+                className="w-full bg-paper border border-white/10 rounded-2xl px-4 py-3 pr-11 text-sm outline-none resize-none text-white placeholder:text-white/35"
+                rows={3}
+                placeholder="為什麼存這則？（可留空）"
+              />
+              {saveModal.note && (
+                    <button
+                      type="button"
+                      aria-label="清除備註"
+                      onClick={() => setSaveModal({ ...saveModal, note: '', noteEdited: true })}
+                      className="absolute right-3 top-3 w-6 h-6 rounded-full bg-white/10 text-white/60 text-xs flex items-center justify-center active:scale-95 transition"
+                    >
+                      ✕
+                    </button>
+                  )}
+            </div>
             <label className="block text-xs text-white/45 mb-2">選擇分類</label>
             <div className="flex flex-wrap gap-2 mb-4">
               {categories.map((cat) => (
