@@ -132,6 +132,26 @@ export default function App() {
   const [newCategoryName, setNewCategoryName] = useState('')
   const [toast, setToast] = useState('')
   const [guideStep, setGuideStep] = useState(null) // null = 關閉；0~3 = 新手引導步驟
+  const [updatingApp, setUpdatingApp] = useState(false)
+
+  const handleForceUpdate = async () => {
+    if (updatingApp) return
+    setUpdatingApp(true)
+    try {
+      if ('serviceWorker' in navigator) {
+        const registrations = await navigator.serviceWorker.getRegistrations()
+        await Promise.all(registrations.map((reg) => reg.unregister()))
+      }
+      if ('caches' in window) {
+        const cacheNames = await caches.keys()
+        await Promise.all(cacheNames.map((name) => caches.delete(name)))
+      }
+    } catch (err) {
+      console.error('強制更新清除快取失敗:', err)
+    } finally {
+      window.location.replace(`${window.location.origin}/?v=${Date.now()}`)
+    }
+  }
 
   const pendingUrlRef = useRef(null)
   const pendingImageRef = useRef(false) // ?action=image 帶入時，登入後自動開收藏圖片視窗
@@ -1673,10 +1693,22 @@ export default function App() {
                 <span className="text-white/35">›</span>
               </button>
               <div className="h-px bg-white/10 mx-5" />
+              <button
+                onClick={handleForceUpdate}
+                disabled={updatingApp}
+                className="w-full flex items-center justify-between px-5 py-4 active:bg-white/5 transition text-left disabled:opacity-60"
+              >
+                <span>{updatingApp ? '🔄 正在清除快取並更新…' : '🔄 檢查並強制更新'}</span>
+                <span className="text-xs text-white/40">{updatingApp ? '請稍候' : '›'}</span>
+              </button>
+              <div className="h-px bg-white/10 mx-5" />
               <button onClick={() => signOut(auth)} className="w-full flex items-center justify-between px-5 py-4 active:bg-white/5 transition text-left">
                 <span className="text-red-400">登出</span>
                 <span className="text-white/35">›</span>
               </button>
+            </div>
+            <div className="text-center text-xs text-white/35 py-1">
+              建置版本：{typeof __BUILD_TIME__ !== 'undefined' ? __BUILD_TIME__ : 'dev'}
             </div>
           </>
         )}
