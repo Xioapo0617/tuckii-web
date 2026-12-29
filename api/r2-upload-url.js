@@ -69,6 +69,6 @@ export default async function handler(req, res) {
     return res.status(200).json({ uploadUrl, publicUrl, key })
   } catch (err) {
     console.error('r2-upload-url error:', err)
-    return res.status(500).json({ error: 'Failed to generate upload URL' })
+    return res.status(500).json({ error: err?.message || 'Failed to generate upload URL' })
   }
 }

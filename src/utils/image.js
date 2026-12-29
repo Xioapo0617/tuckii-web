@@ -100,11 +100,10 @@ export async function compressImageToWebP(file, maxWidth = 1280, quality = 0.82)
 }
 
 /**
- * Compress an image File/Blob for AI analysis: scale so the LONG edge is at
- * most maxDimension px and encode as JPEG. Returns { base64, mimeType }.
- * Smaller payloads keep the Gemini request well inside timeout limits.
+ * Scale an image File/Blob so its long edge is at most maxDimension px and
+ * encode as JPEG. Returns { blob, mimeType, width, height }.
  */
-export async function compressImageToJpeg(file, maxDimension = 1024, quality = 0.8) {
+async function renderJpegBlob(file, maxDimension = 1600, quality = 0.85) {
   const { source, width: origW, height: origH, cleanup } = await loadDrawableImage(file)
 
   try {
@@ -132,9 +131,30 @@ export async function compressImageToJpeg(file, maxDimension = 1024, quality = 0
       )
     })
 
-    const base64 = await blobToBase64(blob)
-    return { base64, mimeType: 'image/jpeg', width: targetW, height: targetH }
+    return { blob, mimeType: 'image/jpeg', width: targetW, height: targetH }
   } finally {
     cleanup()
   }
+}
+
+/**
+ * Compress an image File/Blob for upload: scale so the LONG edge is at most
+ * maxDimension px (default 1600) and encode as JPEG (default quality 0.85).
+ * Returns { blob, mimeType, previewUrl, width, height }.
+ */
+export async function compressImageForUpload(file, maxDimension = 1600, quality = 0.85) {
+  const { blob, mimeType, width, height } = await renderJpegBlob(file, maxDimension, quality)
+  const previewUrl = URL.createObjectURL(blob)
+  return { blob, mimeType, previewUrl, width, height }
+}
+
+/**
+ * Compress an image File/Blob for AI analysis: scale so the LONG edge is at
+ * most maxDimension px and encode as JPEG. Returns { blob, base64, mimeType, width, height }.
+ * Smaller payloads keep the Gemini request well inside timeout limits.
+ */
+export async function compressImageToJpeg(file, maxDimension = 1024, quality = 0.8) {
+  const { blob, mimeType, width, height } = await renderJpegBlob(file, maxDimension, quality)
+  const base64 = await blobToBase64(blob)
+  return { blob, base64, mimeType, width, height }
 }

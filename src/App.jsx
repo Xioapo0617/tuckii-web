@@ -20,7 +20,7 @@ import {
   writeBatch
 } from 'firebase/firestore'
 import { auth, db, googleProvider } from './firebase'
-import { compressImageToWebP, compressImageToJpeg } from './utils/image'
+import { compressImageForUpload, compressImageToJpeg } from './utils/image'
 import {
   TuckiiBackgroundStars,
   TuckiiEmptyIllustration,
@@ -141,12 +141,14 @@ export default function App() {
   const editAddImageInputRef = useRef(null)
   const editReplaceImageInputRef = useRef(null)
   const editReplaceIndexRef = useRef(-1)
+  const toastTimerRef = useRef(null)
   const categoriesRef = useRef(categories)
   categoriesRef.current = categories
 
-  const showToast = (msg) => {
+  const showToast = (msg, duration = 2200) => {
     setToast(msg)
-    window.setTimeout(() => setToast(''), 2200)
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current)
+    toastTimerRef.current = window.setTimeout(() => setToast(''), duration)
   }
 
   // ---- 首次使用：自動跳出新手引導（看過後記錄在 localStorage，不再自動跳）----
@@ -334,23 +336,47 @@ export default function App() {
   }, [user, dataReady, categories.length])
 
   const uploadImageBlobToR2 = async (blob, mimeType, uid) => {
+    let targetBlob = blob
+    let targetMime = mimeType || blob?.type || 'image/jpeg'
+
+    if (targetMime !== 'image/jpeg' || targetBlob?.type !== 'image/jpeg') {
+      const compressed = await compressImageToJpeg(targetBlob, 1600, 0.85)
+      targetBlob = compressed.blob
+      targetMime = compressed.mimeType
+    }
+
     const signRes = await fetch('/api/r2-upload-url', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        contentType: mimeType || 'image/webp',
+        contentType: targetMime,
         userId: uid
       })
     })
-    if (!signRes.ok) throw new Error('Failed to get upload URL')
+    if (!signRes.ok) {
+      const errData = await signRes.json().catch(() => ({}))
+      const detail = errData.error || signRes.statusText || '無法取得上傳網址'
+      throw new Error(`API ${signRes.status}: ${detail}`)
+    }
     const { uploadUrl, publicUrl } = await signRes.json()
 
-    const putRes = await fetch(uploadUrl, {
-      method: 'PUT',
-      headers: { 'Content-Type': mimeType || 'image/webp' },
-      body: blob
-    })
-    if (!putRes.ok) throw new Error('Failed to upload image to R2')
+    let putRes
+    try {
+      putRes = await fetch(uploadUrl, {
+        method: 'PUT',
+        headers: { 'Content-Type': targetMime },
+        body: targetBlob
+      })
+    } catch (networkErr) {
+      throw new Error(`R2 連線失敗 (${networkErr?.message || '網路或 CORS 錯誤'})`)
+    }
+    if (!putRes.ok) {
+      const errText = await putRes.text().catch(() => '')
+      const codeMatch = errText.match(/<Code>([^<]+)<\/Code>/)
+      const msgMatch = errText.match(/<Message>([^<]+)<\/Message>/)
+      const detail = codeMatch?.[1] || msgMatch?.[1] || putRes.statusText || ''
+      throw new Error(`R2 ${putRes.status}${detail ? `: ${detail}` : ''}`)
+    }
     return publicUrl
   }
 
@@ -382,7 +408,7 @@ export default function App() {
     try {
       const processed = []
       for (const file of files) {
-        const compressed = await compressImageToWebP(file, 1280)
+        const compressed = await compressImageForUpload(file, 1600, 0.85)
         processed.push({
           id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
           previewUrl: compressed.previewUrl,
@@ -766,7 +792,7 @@ export default function App() {
           if (item.remoteUrl) {
             uploadedUrls.push(item.remoteUrl)
           } else if (item.blob) {
-            const url = await uploadImageBlobToR2(item.blob, item.mimeType || 'image/webp', user.uid)
+            const url = await uploadImageBlobToR2(item.blob, item.mimeType || 'image/jpeg', user.uid)
             uploadedUrls.push(url)
           }
         }
@@ -784,7 +810,7 @@ export default function App() {
         showToast('已收藏圖片')
       } catch (err) {
         console.error(err)
-        showToast('圖片上傳失敗，請稍後再試')
+        showToast(err?.message ? `圖片上傳失敗：${err.message}` : '圖片上傳失敗：未知錯誤', 4500)
       } finally {
         setSaving(false)
       }
@@ -852,7 +878,7 @@ export default function App() {
     try {
       const processed = []
       for (const file of files) {
-        const compressed = await compressImageToWebP(file, 1280)
+        const compressed = await compressImageForUpload(file, 1600, 0.85)
         processed.push({
           id: `edit-add-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
           previewUrl: compressed.previewUrl,
@@ -872,7 +898,7 @@ export default function App() {
   const handleEditReplaceImage = async (file, idx) => {
     if (!file || !file.type?.startsWith('image/') || idx < 0) return
     try {
-      const compressed = await compressImageToWebP(file, 1280)
+      const compressed = await compressImageForUpload(file, 1600, 0.85)
       const replacement = {
         id: `edit-rep-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         previewUrl: compressed.previewUrl,
@@ -926,7 +952,7 @@ export default function App() {
           if (item.remoteUrl) {
             finalImages.push(item.remoteUrl)
           } else if (item.blob) {
-            const url = await uploadImageBlobToR2(item.blob, item.mimeType || 'image/webp', user.uid)
+            const url = await uploadImageBlobToR2(item.blob, item.mimeType || 'image/jpeg', user.uid)
             finalImages.push(url)
           }
         }
@@ -938,7 +964,7 @@ export default function App() {
       showToast('已更新')
     } catch (err) {
       console.error(err)
-      showToast('圖片上傳或更新失敗，請稍後再試')
+      showToast(err?.message ? `圖片上傳失敗：${err.message}` : '圖片上傳失敗：未知錯誤', 4500)
     } finally {
       setEditSaving(false)
     }
@@ -2406,7 +2432,7 @@ export default function App() {
 
       {/* Toast（避開底部導覽列） */}
       {toast && (
-        <div className="fixed bottom-24 left-1/2 -translate-x-1/2 bg-white text-[#1A1A1A] text-sm font-medium px-4 py-2.5 rounded-full shadow-card z-[60] flex items-center gap-2 whitespace-nowrap">
+        <div className="fixed bottom-24 left-1/2 -translate-x-1/2 bg-white text-[#1A1A1A] text-sm font-medium px-4 py-2.5 rounded-2xl shadow-card z-[60] flex items-center gap-2 max-w-[90vw] text-center">
           <TuckiiToastIcon />
           <span>{toast}</span>
         </div>
